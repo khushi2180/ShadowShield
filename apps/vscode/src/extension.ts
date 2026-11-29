@@ -26,6 +26,14 @@ export function activate(
     // Unit tests may explicitly inject an ipcClient via options.ipcClient.
     activeClient = options?.ipcClient || new RealIpcClient();
 
+    // Initiate non-blocking UDS connection on production activation so the client is warm;
+    // VsCodeEnforcementController also triggers on-demand connect/reconnect on submission.
+    if (!options?.ipcClient && typeof activeClient.connect === 'function') {
+        void activeClient.connect().catch(() => {
+            // Defer error display until user action; submission paths always fail closed.
+        });
+    }
+
     // Initialize enforcement controller
     controller = new VsCodeEnforcementController(activeClient);
 

@@ -1,6 +1,10 @@
 import * as vscode from 'vscode';
 import { VsCodeEnforcementController } from '../controller/enforcement-controller';
-import { DispatchTicket, WebviewState } from '../controller/types';
+import {
+    DispatchTicket,
+    WebviewModelOption,
+    WebviewState,
+} from '../controller/types';
 import { ControlledDispatcher } from '../model/dispatcher';
 import { ModelSelector, VerifiedModelTarget } from '../model/model-selector';
 import { getWebviewHtml } from './webview-html';
@@ -15,6 +19,9 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
     private state: WebviewState = {
         promptText: '',
         selectedService: 'github_copilot',
+        availableModels: [],
+        modelDiscoveryStatus: 'idle',
+        discoveryGeneration: 0,
         banner: { type: 'None' },
         isInspecting: false,
     };
@@ -23,6 +30,7 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
     private isDisposed = false;
     private isSubmitting = false;
     private isProceeding = false;
+    private modelChangeSubscription?: { dispose: () => void };
 
     constructor(
         controller: VsCodeEnforcementController,
@@ -30,7 +38,7 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
     ) {
         this.controller = controller;
         if (optionsOrVscodeRef && typeof optionsOrVscodeRef === 'object') {
-            if ('autoDispatch' in optionsOrVscodeRef) {
+            if ('autoDispatch' in optionsOrVscodeRef || 'vscodeRef' in optionsOrVscodeRef) {
                 this.autoDispatch = !!optionsOrVscodeRef.autoDispatch;
                 this.vscodeRef = optionsOrVscodeRef.vscodeRef || vscode;
             } else {
@@ -49,11 +57,19 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
         _token: vscode.CancellationToken
     ): void {
         this.isDisposed = false;
+        this.disposeModelSubscription();
         this.controller.invalidateActiveTicket('Webview reloaded');
         this.state.promptText = '';
         this.state.selectedCode = undefined;
         this.state.activeFile = undefined;
         this.state.languageId = undefined;
+        this.state.selectedService = 'github_copilot';
+        this.state.selectedModelId = undefined;
+        this.state.selectedModelVendor = undefined;
+        this.state.availableModels = [];
+        this.state.modelDiscoveryStatus = 'loading';
+        this.state.modelDiscoveryError = undefined;
+        this.state.discoveryGeneration++;
         this.state.banner = { type: 'None' };
         this.state.isInspecting = false;
         this.state.lastResponse = undefined;
@@ -73,22 +89,53 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
             });
         }
 
+        if (typeof this.vscodeRef?.lm?.onDidChangeChatModels === 'function') {
+            this.modelChangeSubscription = this.vscodeRef.lm.onDidChangeChatModels(() => {
+                if (!this.isDisposed) {
+                    void this.refreshAvailableModels();
+                }
+            });
+        }
+
         webviewView.webview.onDidReceiveMessage(async (message) => {
             await this.handleWebviewMessage(message);
         });
+
+        const client = this.controller.getClient();
+        if (!client.isConnected() && typeof client.connect === 'function') {
+            void client.connect().catch(() => {
+                // Best-effort pre-connect when Composer view opens; submission paths fail closed.
+            });
+        }
+
+        void this.refreshAvailableModels();
     }
 
     public isWebviewDisposed(): boolean {
         return this.isDisposed;
     }
 
+    private disposeModelSubscription(): void {
+        if (this.modelChangeSubscription && typeof this.modelChangeSubscription.dispose === 'function') {
+            this.modelChangeSubscription.dispose();
+        }
+        this.modelChangeSubscription = undefined;
+    }
+
     public handleDisposal(): void {
         this.isDisposed = true;
+        this.disposeModelSubscription();
         this.controller.invalidateActiveTicket('Webview disposed');
         this.state.promptText = '';
         this.state.selectedCode = undefined;
         this.state.activeFile = undefined;
         this.state.languageId = undefined;
+        this.state.selectedModelId = undefined;
+        this.state.selectedModelVendor = undefined;
+        this.state.availableModels = [];
+        this.state.modelDiscoveryStatus = 'idle';
+        this.state.modelDiscoveryError = undefined;
+        this.state.discoveryGeneration++;
         this.state.banner = { type: 'None' };
         this.state.isInspecting = false;
         this.view = undefined;
@@ -100,6 +147,8 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
         this.state.selectedCode = undefined;
         this.state.activeFile = undefined;
         this.state.languageId = undefined;
+        this.state.selectedModelId = undefined;
+        this.state.selectedModelVendor = undefined;
         this.state.banner = { type: 'None' };
         this.state.isInspecting = false;
         this.state.lastResponse = undefined;
@@ -107,7 +156,126 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
     }
 
     public getState(): WebviewState {
-        return { ...this.state };
+        return {
+            ...this.state,
+            availableModels: [...this.state.availableModels],
+        };
+    }
+
+    private postMessageToWebview(message: any): void {
+        if (this.view && typeof (this.view.webview as any).postMessage === 'function') {
+            void (this.view.webview as any).postMessage(message);
+        }
+    }
+
+    /**
+     * Queries vscode.lm via ModelSelector and updates state using a generation token
+     * so stale discovery responses cannot overwrite newer discovery results.
+     */
+    public async refreshAvailableModels(): Promise<void> {
+        if (this.isDisposed) {
+            return;
+        }
+
+        const generation = ++this.state.discoveryGeneration;
+        const previousModelId = this.state.selectedModelId;
+
+        this.state.modelDiscoveryStatus = 'loading';
+        this.state.modelDiscoveryError = undefined;
+
+        const discovery = await ModelSelector.discoverApprovedModels(
+            this.vscodeRef,
+            this.state.selectedService
+        );
+
+        // Reject stale or post-disposal results
+        if (this.isDisposed || generation !== this.state.discoveryGeneration) {
+            return;
+        }
+
+        if (discovery.error && discovery.models.length === 0) {
+            this.state.availableModels = [];
+            this.state.modelDiscoveryStatus = discovery.error.includes('No language models')
+                ? 'empty'
+                : 'error';
+            this.state.modelDiscoveryError = discovery.error;
+            this.state.selectedModelId = undefined;
+            this.state.selectedModelVendor = undefined;
+
+            const activeTicket = this.controller.getActiveTicket();
+            if (activeTicket && (activeTicket.state === 'PENDING' || activeTicket.state === 'AUTHORIZED')) {
+                this.controller.invalidateActiveTicket('Selected model became unavailable');
+            }
+
+            this.postMessageToWebview({
+                type: 'modelUnavailable',
+                modelId: previousModelId,
+                reason: discovery.error,
+            });
+        } else {
+            const options: WebviewModelOption[] = discovery.models.map((m) => ({
+                id: m.id,
+                name: m.name,
+                vendor: m.vendor,
+                family: m.family,
+                selectable: m.selectable,
+                disabledReason: m.disabledReason,
+            }));
+            const selectable = options.filter((m) => m.selectable);
+
+            this.state.availableModels = options;
+            this.state.modelDiscoveryStatus = selectable.length > 0 ? 'ready' : 'empty';
+            this.state.modelDiscoveryError =
+                selectable.length === 0
+                    ? 'Only blocked dynamic routing models were found. No eligible Copilot model is available.'
+                    : undefined;
+
+            const activeSelection = this.state.selectedModelId ?? previousModelId;
+
+            if (activeSelection) {
+                const stillAvailable = selectable.find((m) => m.id === activeSelection);
+                if (stillAvailable) {
+                    this.state.selectedModelId = stillAvailable.id;
+                    this.state.selectedModelVendor = stillAvailable.vendor;
+                } else {
+                    // Previously selected model disappeared! Fail closed & invalidate active ticket.
+                    this.state.selectedModelId = undefined;
+                    this.state.selectedModelVendor = undefined;
+                    const activeTicket = this.controller.getActiveTicket();
+                    if (activeTicket && (activeTicket.state === 'PENDING' || activeTicket.state === 'AUTHORIZED')) {
+                        this.controller.invalidateActiveTicket(
+                            `Previously selected model "${activeSelection}" is no longer available`
+                        );
+                    }
+                    this.postMessageToWebview({
+                        type: 'modelUnavailable',
+                        modelId: activeSelection,
+                        reason: `Model "${activeSelection}" disappeared and is no longer available.`,
+                    });
+                }
+            } else if (options.length === 1 && selectable.length === 1) {
+                // Follow existing policy: single unambiguous Copilot model may be pre-selected
+                this.state.selectedModelId = selectable[0].id;
+                this.state.selectedModelVendor = selectable[0].vendor;
+            } else {
+                // Multiple models exist: never auto-select the first one
+                this.state.selectedModelId = undefined;
+                this.state.selectedModelVendor = undefined;
+            }
+        }
+
+        if (!this.isSubmitting && !this.isProceeding && !this.controller.isBusy()) {
+            this.updateView();
+        }
+
+        this.postMessageToWebview({
+            type: 'modelsDiscovered',
+            models: this.state.availableModels,
+            selectedModelId: this.state.selectedModelId,
+            status: this.state.modelDiscoveryStatus,
+            error: this.state.modelDiscoveryError,
+            generation,
+        });
     }
 
     public captureActiveEditorSelection(): void {
@@ -140,9 +308,38 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
         this.view.webview.html = getWebviewHtml(this.state);
     }
 
-    public async executeDispatch(ticket: DispatchTicket, targetModel: any): Promise<void> {
+    /**
+     * Re-resolves the exact target model from vscode.lm immediately prior to sendRequest()
+     * and validates the AUTHORIZED ticket before dispatching.
+     */
+    public async executeDispatch(ticket: DispatchTicket, _targetModel?: any): Promise<void> {
         try {
-            const result = await ControlledDispatcher.dispatchToModel(ticket, targetModel, {
+            if (
+                this.state.selectedModelId &&
+                ticket.modelId &&
+                this.state.selectedModelId !== ticket.modelId
+            ) {
+                this.controller.invalidateActiveTicket(
+                    'Target language model changed immediately before dispatch.'
+                );
+                return;
+            }
+
+            const freshTarget = await ModelSelector.resolveApprovedModel(
+                this.vscodeRef,
+                ticket.modelId
+            );
+
+            this.controller.validateTicketBeforeDispatch(
+                ticket.id,
+                this.state.promptText,
+                this.state.selectedCode,
+                freshTarget.modelId,
+                freshTarget.vendor,
+                freshTarget.serviceId
+            );
+
+            const result = await ControlledDispatcher.dispatchToModel(ticket, freshTarget.model, {
                 vscodeRef: this.vscodeRef,
             });
 
@@ -151,7 +348,7 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 this.controller.setBanner({
                     type: 'Allow',
                     title: 'Response Received',
-                    message: `Response from ${result.destinationService} received successfully.`,
+                    message: `Response from ${result.destinationService} (${freshTarget.modelId}) received successfully.`,
                 });
             } else if (!result.success) {
                 this.controller.setBanner({
@@ -161,37 +358,165 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 });
             }
         } catch (err: any) {
+            if (ticket.state !== 'CONSUMED') {
+                this.controller.invalidateActiveTicket(
+                    err?.message || 'Pre-dispatch model verification failed.'
+                );
+            }
             this.controller.setBanner({
                 type: 'Disconnected',
-                title: 'Dispatch Error',
+                title: 'Protection Unavailable (Fail Closed)',
                 message: err?.message || 'Error during language model dispatch.',
             });
         }
     }
 
+    private invalidateOnModelOrProviderChange(reason: string): void {
+        const ticket = this.controller.getActiveTicket();
+        if (ticket && (ticket.state === 'PENDING' || ticket.state === 'AUTHORIZED')) {
+            this.controller.invalidateActiveTicket(reason);
+        }
+    }
+
     public async handleWebviewMessage(message: any): Promise<void> {
-        if (this.isDisposed) {
+        if (this.isDisposed || !message || typeof message !== 'object') {
             return;
         }
 
         switch (message.type) {
+            case 'refreshModels': {
+                if (typeof message.prompt === 'string') {
+                    this.state.promptText = message.prompt;
+                }
+                await this.refreshAvailableModels();
+                break;
+            }
+
+            case 'providerChanged': {
+                if (typeof message.prompt === 'string') {
+                    this.state.promptText = message.prompt;
+                }
+                const nextService = typeof message.serviceId === 'string' ? message.serviceId : '';
+                if (nextService !== 'github_copilot') {
+                    this.state.selectedModelId = undefined;
+                    this.state.selectedModelVendor = undefined;
+                    this.invalidateOnModelOrProviderChange(
+                        `Unapproved provider "${nextService}" rejected`
+                    );
+                    this.controller.setBanner({
+                        type: 'Block',
+                        title: 'Unapproved AI Provider',
+                        message: `Provider "${nextService}" is not permitted. Only GitHub Copilot is supported.`,
+                    });
+                    this.updateView();
+                    return;
+                }
+                if (nextService !== this.state.selectedService) {
+                    this.state.selectedService = nextService;
+                    this.state.selectedModelId = undefined;
+                    this.state.selectedModelVendor = undefined;
+                    this.invalidateOnModelOrProviderChange('AI provider changed');
+                    await this.refreshAvailableModels();
+                }
+                break;
+            }
+
+            case 'selectModel':
+            case 'modelSelectionChanged': {
+                if (typeof message.prompt === 'string') {
+                    this.state.promptText = message.prompt;
+                }
+                if (typeof message.modelId !== 'string') {
+                    return;
+                }
+
+                const candidateId = message.modelId.trim();
+                if (!candidateId) {
+                    this.state.selectedModelId = undefined;
+                    this.state.selectedModelVendor = undefined;
+                    this.invalidateOnModelOrProviderChange('Model selection cleared');
+                    this.updateView();
+                    return;
+                }
+
+                try {
+                    const verified = await ModelSelector.resolveApprovedModel(
+                        this.vscodeRef,
+                        candidateId
+                    );
+                    const changed = this.state.selectedModelId !== verified.modelId;
+                    this.state.selectedModelId = verified.modelId;
+                    this.state.selectedModelVendor = verified.vendor;
+                    if (changed) {
+                        this.invalidateOnModelOrProviderChange(
+                            `Selected model changed to "${verified.modelId}". Re-inspect before submitting.`
+                        );
+                    }
+                } catch (err: any) {
+                    this.state.selectedModelId = undefined;
+                    this.state.selectedModelVendor = undefined;
+                    this.invalidateOnModelOrProviderChange(
+                        err?.message || 'Selected model rejected by security policy'
+                    );
+                    this.controller.setBanner({
+                        type: 'Disconnected',
+                        title: 'Protection Unavailable (Fail Closed)',
+                        message: err?.message || 'Invalid model selection rejected.',
+                    });
+                }
+                this.updateView();
+                break;
+            }
+
+            case 'promptChanged': {
+                if (typeof message.prompt === 'string') {
+                    this.state.promptText = message.prompt;
+                }
+                break;
+            }
+
             case 'submit': {
                 if (this.isSubmitting || this.controller.isBusy()) {
                     return;
                 }
+                if (typeof message.prompt !== 'string') {
+                    return;
+                }
+
                 this.isSubmitting = true;
                 try {
-                    this.state.promptText = message.prompt || '';
-                    this.state.selectedService = message.serviceId || 'github_copilot';
-                    const intendedModelId = message.modelId || this.state.selectedModelId;
+                    const requestedService =
+                        typeof message.serviceId === 'string' && message.serviceId.trim()
+                            ? message.serviceId.trim()
+                            : 'github_copilot';
+                    this.state.promptText = message.prompt;
+                    this.state.lastResponse = undefined;
+
+                    if (requestedService !== 'github_copilot') {
+                        this.controller.setBanner({
+                            type: 'Block',
+                            title: 'Unapproved AI Provider',
+                            message: `Provider "${requestedService}" is not permitted. Only GitHub Copilot is supported.`,
+                        });
+                        this.updateView();
+                        return;
+                    }
+                    this.state.selectedService = requestedService;
+
+                    const intendedModelId =
+                        typeof message.modelId === 'string' && message.modelId.trim()
+                            ? message.modelId.trim()
+                            : this.state.selectedModelId;
                     this.updateView();
 
-                    let verifiedTarget: VerifiedModelTarget | undefined;
+                    let verifiedTarget: VerifiedModelTarget;
                     try {
                         verifiedTarget = await ModelSelector.resolveApprovedModel(
                             this.vscodeRef,
                             intendedModelId
                         );
+                        this.state.selectedModelId = verifiedTarget.modelId;
+                        this.state.selectedModelVendor = verifiedTarget.vendor;
                     } catch (err: any) {
                         this.controller.setBanner({
                             type: 'Disconnected',
@@ -239,6 +564,8 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
 
             case 'clearPrompt': {
                 this.state.promptText = '';
+                this.state.lastResponse = undefined;
+                this.controller.invalidateActiveTicket('Prompt cleared');
                 this.controller.clearBanner();
                 this.updateView();
                 break;
@@ -261,23 +588,36 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 try {
                     const ticket = this.controller.getActiveTicket();
                     if (ticket) {
+                        const currentPrompt =
+                            typeof message.prompt === 'string'
+                                ? message.prompt
+                                : this.state.promptText;
+                        const currentSelectedModelId =
+                            typeof message.modelId === 'string' && message.modelId.trim()
+                                ? message.modelId.trim()
+                                : this.state.selectedModelId ?? ticket.modelId;
+
                         try {
                             const verifiedTarget = await ModelSelector.resolveApprovedModel(
                                 this.vscodeRef,
-                                ticket.modelId
+                                currentSelectedModelId
                             );
 
                             const updatedTicket = await this.controller.handleCoachProceed(
                                 ticket.id,
-                                this.state.promptText,
+                                currentPrompt,
                                 this.state.selectedCode,
-                                { modelId: verifiedTarget.modelId, modelVendor: verifiedTarget.vendor }
+                                { modelId: verifiedTarget.modelId, modelVendor: verifiedTarget.vendor },
+                                this.state.selectedService
                             );
 
                             if (this.autoDispatch && updatedTicket.state === 'AUTHORIZED') {
                                 await this.executeDispatch(updatedTicket, verifiedTarget.model);
                             }
                         } catch (err: any) {
+                            this.controller.invalidateActiveTicket(
+                                err?.message || 'Coach proceed failed model validation'
+                            );
                             this.controller.setBanner({
                                 type: 'Disconnected',
                                 title: 'Protection Unavailable (Fail Closed)',
@@ -309,26 +649,35 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 try {
                     const ticket = this.controller.getActiveTicket();
                     if (ticket && ticket.authorizedContent) {
+                        const currentSelectedModelId =
+                            typeof message.modelId === 'string' && message.modelId.trim()
+                                ? message.modelId.trim()
+                                : this.state.selectedModelId ?? ticket.modelId;
+
                         try {
                             // Write sanitized text back into prompt
                             this.state.promptText = ticket.authorizedContent;
 
                             const verifiedTarget = await ModelSelector.resolveApprovedModel(
                                 this.vscodeRef,
-                                ticket.modelId
+                                currentSelectedModelId
                             );
 
                             const updatedTicket = this.controller.handleRedactProceed(
                                 ticket.id,
                                 this.state.promptText,
                                 this.state.selectedCode,
-                                { modelId: verifiedTarget.modelId, modelVendor: verifiedTarget.vendor }
+                                { modelId: verifiedTarget.modelId, modelVendor: verifiedTarget.vendor },
+                                this.state.selectedService
                             );
 
                             if (this.autoDispatch && updatedTicket.state === 'AUTHORIZED') {
                                 await this.executeDispatch(updatedTicket, verifiedTarget.model);
                             }
                         } catch (err: any) {
+                            this.controller.invalidateActiveTicket(
+                                err?.message || 'Redact proceed failed model validation'
+                            );
                             this.controller.setBanner({
                                 type: 'Disconnected',
                                 title: 'Protection Unavailable (Fail Closed)',

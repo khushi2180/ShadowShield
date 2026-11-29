@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as vscode from 'vscode';
 import { activate, deactivate, _getInternalState } from '../../src/extension';
 import { MockIpcClient } from '../../src/ipc/mock-client';
@@ -42,6 +42,10 @@ describe('VS Code Extension Activation', () => {
         mockContext = {
             subscriptions: [],
         } as any;
+    });
+
+    afterEach(() => {
+        deactivate();
     });
 
     it('activates successfully with mock client and registers webview provider and commands', () => {

@@ -64,6 +64,48 @@ export type BannerState =
           message: string;
       };
 
+export interface WebviewModelOption {
+    id: string;
+    name: string;
+    vendor: string;
+    family: string;
+    selectable: boolean;
+    disabledReason?: string;
+}
+
+export type ModelDiscoveryStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error';
+
+export type WebviewIncomingMessage =
+    | { type: 'submit'; prompt: string; serviceId?: string; modelId?: string }
+    | { type: 'modelSelectionChanged'; modelId: string; prompt?: string }
+    | { type: 'selectModel'; modelId: string; prompt?: string }
+    | { type: 'providerChanged'; serviceId: string; prompt?: string }
+    | { type: 'refreshModels'; prompt?: string }
+    | { type: 'promptChanged'; prompt: string }
+    | { type: 'captureSelection' }
+    | { type: 'clearSelection' }
+    | { type: 'clearPrompt' }
+    | { type: 'coachCancel' }
+    | { type: 'coachProceed'; prompt?: string; modelId?: string }
+    | { type: 'redactCancel' }
+    | { type: 'redactProceed'; prompt?: string; modelId?: string }
+    | { type: 'clearBanner' };
+
+export type WebviewOutgoingMessage =
+    | {
+          type: 'modelsDiscovered';
+          models: WebviewModelOption[];
+          selectedModelId?: string;
+          status: ModelDiscoveryStatus;
+          error?: string;
+          generation: number;
+      }
+    | {
+          type: 'modelUnavailable';
+          modelId?: string;
+          reason: string;
+      };
+
 export interface WebviewState {
     promptText: string;
     selectedCode?: string;
@@ -71,6 +113,11 @@ export interface WebviewState {
     languageId?: string;
     selectedService: string;
     selectedModelId?: string;
+    selectedModelVendor?: string;
+    availableModels: WebviewModelOption[];
+    modelDiscoveryStatus: ModelDiscoveryStatus;
+    modelDiscoveryError?: string;
+    discoveryGeneration: number;
     banner: BannerState;
     isInspecting: boolean;
     lastResponse?: string;
