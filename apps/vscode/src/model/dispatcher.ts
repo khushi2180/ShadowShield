@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { DispatchTicket } from '../controller/types';
+import { ModelSelector } from './model-selector';
 
 export interface DispatchResult {
     success: boolean;
@@ -65,6 +66,25 @@ export class ControlledDispatcher {
             ticket.state = 'INVALIDATED';
             throw new Error(
                 `Security violation: Target model vendor "${targetModel.vendor}" is not approved (expected "copilot")`
+            );
+        }
+
+        if (typeof targetModel.id !== 'string' || !targetModel.id.trim()) {
+            ticket.state = 'INVALIDATED';
+            throw new Error('Security violation: Target model is missing an exact model ID');
+        }
+
+        if (ModelSelector.isDynamicRoutingModel(targetModel)) {
+            ticket.state = 'INVALIDATED';
+            throw new Error(
+                `Security violation: Dynamic routing model "${targetModel.id}" cannot be used for dispatch`
+            );
+        }
+
+        if (ticket.modelVendor && targetModel.vendor !== ticket.modelVendor) {
+            ticket.state = 'INVALIDATED';
+            throw new Error(
+                `Security violation: Target model vendor "${targetModel.vendor}" does not match authorized model vendor "${ticket.modelVendor}"`
             );
         }
 

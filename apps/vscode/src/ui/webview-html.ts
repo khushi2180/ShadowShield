@@ -1,5 +1,5 @@
 import * as crypto from 'crypto';
-import { BannerState, WebviewState } from '../controller/types';
+import { BannerState, WebviewModelOption, WebviewState } from '../controller/types';
 
 /**
  * Generates secure, CSP-compliant HTML for the ShadowShield prompt composer webview.
@@ -14,6 +14,84 @@ export function getWebviewHtml(state: WebviewState): string {
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;')
             .replace(/'/g, '&#039;');
+
+    const availableModels: WebviewModelOption[] = Array.isArray(state.availableModels)
+        ? state.availableModels
+        : [];
+    const selectableModels = availableModels.filter((m) => m.selectable);
+    const hasSelectedValidModel = Boolean(
+        state.selectedModelId && selectableModels.some((m) => m.id === state.selectedModelId)
+    );
+    const isModelsReady =
+        state.modelDiscoveryStatus === 'ready' && selectableModels.length > 0;
+    const isSubmitDisabled = state.isInspecting || !isModelsReady || !hasSelectedValidModel;
+
+    const formatModelLabel = (m: WebviewModelOption): string => {
+        const displayName = m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.name || m.id;
+        return m.selectable
+            ? displayName
+            : `${displayName} [Blocked: ${m.disabledReason || 'dynamic routing'}]`;
+    };
+
+    const renderModelOptions = (): string => {
+        if (state.modelDiscoveryStatus === 'loading') {
+            return '<option value="" selected disabled>Discovering Copilot models...</option>';
+        }
+        if (state.modelDiscoveryStatus === 'error') {
+            return '<option value="" selected disabled>Model discovery unavailable</option>';
+        }
+        if (availableModels.length === 0 || selectableModels.length === 0) {
+            if (availableModels.length > 0) {
+                const blockedOptions = availableModels
+                    .map(
+                        (m) =>
+                            `<option value="${escapeHtml(m.id)}" disabled>${escapeHtml(
+                                formatModelLabel(m)
+                            )}</option>`
+                    )
+                    .join('');
+                return `<option value="" selected disabled>No eligible Copilot models available</option>${blockedOptions}`;
+            }
+            return '<option value="" selected disabled>No Copilot models available</option>';
+        }
+
+        const placeholder = !hasSelectedValidModel
+            ? '<option value="" selected disabled>-- Select a model --</option>'
+            : '';
+        const options = availableModels
+            .map((m) => {
+                const selectedAttr =
+                    m.selectable && m.id === state.selectedModelId ? ' selected' : '';
+                const disabledAttr = !m.selectable ? ' disabled' : '';
+                return `<option value="${escapeHtml(m.id)}"${selectedAttr}${disabledAttr}>${escapeHtml(
+                    formatModelLabel(m)
+                )}</option>`;
+            })
+            .join('');
+        return placeholder + options;
+    };
+
+    const renderModelHint = (): string => {
+        if (state.modelDiscoveryStatus === 'error') {
+            return `<div class="model-status model-status-error" id="model-status">${escapeHtml(
+                state.modelDiscoveryError ||
+                    'Failed to discover language models. Unsafe dispatch is disabled.'
+            )}</div>`;
+        }
+        if (state.modelDiscoveryStatus === 'empty' || (state.modelDiscoveryStatus === 'ready' && selectableModels.length === 0)) {
+            return `<div class="model-status model-status-error" id="model-status">${escapeHtml(
+                state.modelDiscoveryError ||
+                    'No eligible GitHub Copilot models available. Submission is disabled.'
+            )}</div>`;
+        }
+        if (isModelsReady && !hasSelectedValidModel) {
+            return '<div class="model-status model-status-warn" id="model-status">Select an exact Copilot model to bind authorization before submitting.</div>';
+        }
+        if (state.modelDiscoveryStatus === 'loading') {
+            return '<div class="model-status" id="model-status">Discovering available Copilot models...</div>';
+        }
+        return '';
+    };
 
     const selectionHtml = state.selectedCode
         ? `
@@ -154,6 +232,73 @@ export function getWebviewHtml(state: WebviewState): string {
             border-radius: 4px;
             padding: 4px 8px;
             font-size: 12px;
+        }
+
+        .selectors {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .selector-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .selector-label {
+            font-size: 11px;
+            color: #9ca3af;
+            min-width: 56px;
+        }
+
+        .selector-row .service-select {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .model-status {
+            font-size: 11px;
+            line-height: 1.3;
+            padding: 4px 6px;
+            border-radius: 3px;
+            color: #9ca3af;
+        }
+
+        .model-status-warn {
+            color: #fbbf24;
+            background: rgba(245, 158, 11, 0.1);
+            border: 1px solid rgba(245, 158, 11, 0.3);
+        }
+
+        .model-status-error {
+            color: #fca5a5;
+            background: rgba(239, 68, 68, 0.12);
+            border: 1px solid rgba(239, 68, 68, 0.35);
+        }
+
+        .response-card {
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            padding: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .response-title {
+            font-size: 11px;
+            font-weight: 600;
+            color: #93c5fd;
+        }
+
+        .response-body {
+            font-size: 12px;
+            line-height: 1.45;
+            white-space: pre-wrap;
+            word-break: break-word;
+            margin: 0;
         }
 
         .selection-card {
@@ -370,12 +515,23 @@ export function getWebviewHtml(state: WebviewState): string {
             <svg class="shield-icon" viewBox="0 0 24 24"><path fill="currentColor" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             <span>ShadowShield</span>
         </div>
-        <select id="service-select" class="service-select">
-            <option value="github_copilot" ${state.selectedService === 'github_copilot' ? 'selected' : ''}>GitHub Copilot</option>
-            <option value="chatgpt" ${state.selectedService === 'chatgpt' ? 'selected' : ''}>ChatGPT</option>
-            <option value="claude" ${state.selectedService === 'claude' ? 'selected' : ''}>Claude</option>
-            <option value="gemini" ${state.selectedService === 'gemini' ? 'selected' : ''}>Gemini</option>
-        </select>
+    </div>
+
+    <div class="selectors">
+        <div class="selector-row">
+            <label for="service-select" class="selector-label">Provider:</label>
+            <select id="service-select" class="service-select" ${state.isInspecting ? 'disabled' : ''}>
+                <option value="github_copilot" ${state.selectedService === 'github_copilot' ? 'selected' : ''}>GitHub Copilot</option>
+            </select>
+        </div>
+        <div class="selector-row">
+            <label for="model-select" class="selector-label">Model:</label>
+            <select id="model-select" class="service-select" ${state.isInspecting || !isModelsReady ? 'disabled' : ''}>
+                ${renderModelOptions()}
+            </select>
+            <button type="button" class="btn-secondary btn-sm" id="btn-refresh-models" title="Refresh available models" ${state.isInspecting ? 'disabled' : ''}>Refresh</button>
+        </div>
+        ${renderModelHint()}
     </div>
 
     ${selectionHtml}
@@ -390,7 +546,7 @@ export function getWebviewHtml(state: WebviewState): string {
 
     <div class="controls">
         <button type="button" class="btn-secondary" id="btn-clear-all" ${state.isInspecting ? 'disabled' : ''}>Clear</button>
-        <button type="button" class="btn-primary" id="btn-submit" ${state.isInspecting ? 'disabled' : ''}>
+        <button type="button" class="btn-primary" id="btn-submit" ${isSubmitDisabled ? 'disabled' : ''}>
             ${state.isInspecting ? 'Inspecting...' : 'Inspect & Submit'}
         </button>
     </div>
@@ -399,12 +555,23 @@ export function getWebviewHtml(state: WebviewState): string {
         ${renderBanner(state.banner)}
     </div>
 
+    ${
+        state.lastResponse
+            ? `<div class="response-card" id="response-region">
+        <div class="response-title">Model Response</div>
+        <pre class="response-body">${escapeHtml(state.lastResponse)}</pre>
+    </div>`
+            : ''
+    }
+
     <script nonce="${nonce}">
         const vscode = acquireVsCodeApi();
 
         const promptInput = document.getElementById('prompt-input');
         const submitBtn = document.getElementById('btn-submit');
         const serviceSelect = document.getElementById('service-select');
+        const modelSelect = document.getElementById('model-select');
+        const refreshModelsBtn = document.getElementById('btn-refresh-models');
         const clearBtn = document.getElementById('btn-clear-all');
         const captureBtn = document.getElementById('btn-capture-selection');
         const clearSelectionBtn = document.getElementById('btn-clear-selection');
@@ -415,14 +582,56 @@ export function getWebviewHtml(state: WebviewState): string {
         const btnRedactProceed = document.getElementById('btn-redact-proceed');
         const btnBlockDismiss = document.getElementById('btn-block-dismiss');
 
+        function updateSubmitState() {
+            if (!submitBtn) return;
+            const selectedModel = modelSelect ? modelSelect.value : '';
+            submitBtn.disabled = !selectedModel || (modelSelect && modelSelect.disabled);
+        }
+
         function doSubmit() {
             const prompt = promptInput.value.trim();
             if (!prompt) return;
-            const serviceId = serviceSelect.value;
+            const serviceId = serviceSelect ? serviceSelect.value : 'github_copilot';
+            const modelId = modelSelect ? modelSelect.value : '';
+            if (!modelId) {
+                updateSubmitState();
+                return;
+            }
             vscode.postMessage({
                 type: 'submit',
                 prompt: promptInput.value,
-                serviceId
+                serviceId,
+                modelId
+            });
+        }
+
+        if (serviceSelect) {
+            serviceSelect.addEventListener('change', () => {
+                vscode.postMessage({
+                    type: 'providerChanged',
+                    serviceId: serviceSelect.value,
+                    prompt: promptInput ? promptInput.value : undefined
+                });
+            });
+        }
+
+        if (modelSelect) {
+            modelSelect.addEventListener('change', () => {
+                updateSubmitState();
+                vscode.postMessage({
+                    type: 'modelSelectionChanged',
+                    modelId: modelSelect.value,
+                    prompt: promptInput ? promptInput.value : undefined
+                });
+            });
+        }
+
+        if (refreshModelsBtn) {
+            refreshModelsBtn.addEventListener('click', () => {
+                vscode.postMessage({
+                    type: 'refreshModels',
+                    prompt: promptInput ? promptInput.value : undefined
+                });
             });
         }
 
@@ -468,7 +677,11 @@ export function getWebviewHtml(state: WebviewState): string {
 
         if (btnCoachProceed) {
             btnCoachProceed.addEventListener('click', () => {
-                vscode.postMessage({ type: 'coachProceed' });
+                vscode.postMessage({
+                    type: 'coachProceed',
+                    prompt: promptInput ? promptInput.value : undefined,
+                    modelId: modelSelect ? modelSelect.value : undefined
+                });
             });
         }
 
@@ -480,7 +693,11 @@ export function getWebviewHtml(state: WebviewState): string {
 
         if (btnRedactProceed) {
             btnRedactProceed.addEventListener('click', () => {
-                vscode.postMessage({ type: 'redactProceed' });
+                vscode.postMessage({
+                    type: 'redactProceed',
+                    prompt: promptInput ? promptInput.value : undefined,
+                    modelId: modelSelect ? modelSelect.value : undefined
+                });
             });
         }
 
@@ -489,6 +706,47 @@ export function getWebviewHtml(state: WebviewState): string {
                 vscode.postMessage({ type: 'clearBanner' });
             });
         }
+
+        window.addEventListener('message', (event) => {
+            const msg = event.data;
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'modelsDiscovered' && modelSelect) {
+                while (modelSelect.firstChild) {
+                    modelSelect.removeChild(modelSelect.firstChild);
+                }
+                const models = Array.isArray(msg.models) ? msg.models : [];
+                const selectable = models.filter((m) => m && m.selectable);
+                if (models.length === 0 || selectable.length === 0) {
+                    const opt = document.createElement('option');
+                    opt.value = '';
+                    opt.textContent = 'No eligible Copilot models available';
+                    opt.disabled = true;
+                    opt.selected = true;
+                    modelSelect.appendChild(opt);
+                    modelSelect.disabled = true;
+                } else {
+                    if (!msg.selectedModelId) {
+                        const placeholder = document.createElement('option');
+                        placeholder.value = '';
+                        placeholder.textContent = '-- Select a model --';
+                        placeholder.disabled = true;
+                        placeholder.selected = true;
+                        modelSelect.appendChild(placeholder);
+                    }
+                    for (const m of models) {
+                        const opt = document.createElement('option');
+                        opt.value = m.id;
+                        const label = m.name && m.name !== m.id ? m.name + ' (' + m.id + ')' : (m.name || m.id);
+                        opt.textContent = m.selectable ? label : label + ' [Blocked]';
+                        opt.disabled = !m.selectable;
+                        opt.selected = Boolean(m.selectable && m.id === msg.selectedModelId);
+                        modelSelect.appendChild(opt);
+                    }
+                    modelSelect.disabled = false;
+                }
+                updateSubmitState();
+            }
+        });
     </script>
 </body>
 </html>`;

@@ -1,5 +1,6 @@
 import { IIpcClient } from '../ipc/client-interface';
-import { BannerState, DispatchTicket, TicketState } from './types';
+import { ModelSelector } from '../model/model-selector';
+import { BannerState, DispatchTicket } from './types';
 import { hashContent } from '../util/crypto';
 
 export class VsCodeEnforcementController {
@@ -66,7 +67,26 @@ export class VsCodeEnforcementController {
             throw new Error('Prompt cannot be empty');
         }
 
-        // Strict model vendor validation
+        // Strict provider and model identity validation
+        if (serviceId !== 'github_copilot') {
+            const ticketId = `sub_${Date.now()}_${++this.ticketCounter}`;
+            const failedTicket: DispatchTicket = {
+                id: ticketId,
+                contentHash: hashContent(promptText),
+                targetService: serviceId,
+                state: 'INVALIDATED',
+                rawContent: promptText,
+                createdAt: Date.now(),
+                modelId: modelInfo?.modelId,
+                modelVendor: modelInfo?.modelVendor,
+            };
+            this.failClosed(
+                failedTicket,
+                `Security violation: Provider "${serviceId}" is unapproved (expected "github_copilot").`
+            );
+            return failedTicket;
+        }
+
         if (modelInfo && modelInfo.modelVendor !== 'copilot') {
             const ticketId = `sub_${Date.now()}_${++this.ticketCounter}`;
             const failedTicket: DispatchTicket = {
@@ -82,6 +102,25 @@ export class VsCodeEnforcementController {
             this.failClosed(
                 failedTicket,
                 `Security violation: Model vendor "${modelInfo.modelVendor}" is unapproved (expected "copilot").`
+            );
+            return failedTicket;
+        }
+
+        if (modelInfo && ModelSelector.isDynamicRoutingModel(modelInfo.modelId)) {
+            const ticketId = `sub_${Date.now()}_${++this.ticketCounter}`;
+            const failedTicket: DispatchTicket = {
+                id: ticketId,
+                contentHash: hashContent(promptText),
+                targetService: serviceId,
+                state: 'INVALIDATED',
+                rawContent: promptText,
+                createdAt: Date.now(),
+                modelId: modelInfo.modelId,
+                modelVendor: modelInfo.modelVendor,
+            };
+            this.failClosed(
+                failedTicket,
+                `Security violation: Dynamic routing model "${modelInfo.modelId}" cannot be bound to authorization.`
             );
             return failedTicket;
         }
@@ -107,8 +146,7 @@ export class VsCodeEnforcementController {
         this.isInspecting = true;
 
         try {
-            if (!this.client.isConnected()) {
-                this.failClosed(ticket, 'Agent disconnected. Submission blocked.');
+            if (!(await this.ensureConnected(ticket))) {
                 return ticket;
             }
 
@@ -264,13 +302,14 @@ export class VsCodeEnforcementController {
 
     /**
      * Handles user clicking Proceed on a Coach banner.
-     * Enforces stale-content and model-stability protection before resuming.
+     * Enforces stale-content and model/provider-stability protection before resuming.
      */
     public async handleCoachProceed(
         ticketId: string,
         currentPromptText: string,
         currentSelectedCode?: string,
-        currentModelInfo?: { modelId: string; modelVendor: string }
+        currentModelInfo?: { modelId: string; modelVendor: string },
+        currentServiceId?: string
     ): Promise<DispatchTicket> {
         if (this.isInspecting) {
             throw new Error('A security inspection is already in progress.');
@@ -299,19 +338,7 @@ export class VsCodeEnforcementController {
             return ticket;
         }
 
-        // Model identity check
-        if (
-            ticket.modelId &&
-            currentModelInfo &&
-            currentModelInfo.modelId !== ticket.modelId
-        ) {
-            ticket.state = 'INVALIDATED';
-            this.currentBanner = {
-                type: 'Block',
-                title: 'Submission Cancelled (Model Changed)',
-                message:
-                    'Target language model changed while awaiting confirmation. Inspection discarded.',
-            };
+        if (!this.verifyModelAndProviderStability(ticket, currentModelInfo, currentServiceId)) {
             return ticket;
         }
 
@@ -359,7 +386,8 @@ export class VsCodeEnforcementController {
         ticketId: string,
         currentPromptText: string,
         currentSelectedCode?: string,
-        currentModelInfo?: { modelId: string; modelVendor: string }
+        currentModelInfo?: { modelId: string; modelVendor: string },
+        currentServiceId?: string
     ): DispatchTicket {
         const ticket = this.validatePendingTicket(ticketId);
 
@@ -403,19 +431,7 @@ export class VsCodeEnforcementController {
             return ticket;
         }
 
-        // Model identity check
-        if (
-            ticket.modelId &&
-            currentModelInfo &&
-            currentModelInfo.modelId !== ticket.modelId
-        ) {
-            ticket.state = 'INVALIDATED';
-            this.currentBanner = {
-                type: 'Block',
-                title: 'Submission Cancelled (Model Changed)',
-                message:
-                    'Target language model changed while awaiting confirmation. Inspection discarded.',
-            };
+        if (!this.verifyModelAndProviderStability(ticket, currentModelInfo, currentServiceId)) {
             return ticket;
         }
 
@@ -443,7 +459,9 @@ export class VsCodeEnforcementController {
         ticketId: string,
         currentPromptText: string,
         currentSelectedCode?: string,
-        currentModelId?: string
+        currentModelId?: string,
+        currentModelVendor?: string,
+        currentServiceId?: string
     ): DispatchTicket {
         const ticket = this.activeTicket;
         if (!ticket || ticket.id !== ticketId) {
@@ -455,8 +473,22 @@ export class VsCodeEnforcementController {
             );
         }
 
+        if (currentServiceId !== undefined && currentServiceId !== ticket.targetService) {
+            ticket.state = 'INVALIDATED';
+            this.currentBanner = {
+                type: 'Block',
+                title: 'Submission Cancelled (Provider Changed)',
+                message: 'Target AI provider changed after authorization. Submission blocked.',
+            };
+            throw new Error('Security violation: Provider identity changed after authorization.');
+        }
+
         // Verify model identity
-        if (ticket.modelId && currentModelId && ticket.modelId !== currentModelId) {
+        if (
+            ticket.modelId &&
+            currentModelId !== undefined &&
+            ticket.modelId !== currentModelId
+        ) {
             ticket.state = 'INVALIDATED';
             this.currentBanner = {
                 type: 'Block',
@@ -464,6 +496,20 @@ export class VsCodeEnforcementController {
                 message: 'Target language model changed after authorization. Submission blocked.',
             };
             throw new Error('Security violation: Model identity changed after authorization.');
+        }
+
+        if (
+            ticket.modelVendor &&
+            currentModelVendor !== undefined &&
+            ticket.modelVendor !== currentModelVendor
+        ) {
+            ticket.state = 'INVALIDATED';
+            this.currentBanner = {
+                type: 'Block',
+                title: 'Submission Cancelled (Model Changed)',
+                message: 'Target language model vendor changed after authorization. Submission blocked.',
+            };
+            throw new Error('Security violation: Model vendor changed after authorization.');
         }
 
         // Content verification
@@ -508,7 +554,7 @@ export class VsCodeEnforcementController {
     }
 
     public invalidateActiveTicket(reason: string): DispatchTicket | null {
-        if (this.activeTicket) {
+        if (this.activeTicket && this.activeTicket.state !== 'CONSUMED') {
             this.activeTicket.state = 'INVALIDATED';
         }
         this.currentBanner = {
@@ -530,6 +576,64 @@ export class VsCodeEnforcementController {
             );
         }
         return this.activeTicket;
+    }
+
+    private async ensureConnected(ticket: DispatchTicket): Promise<boolean> {
+        if (this.client.isConnected()) {
+            return true;
+        }
+
+        if (typeof this.client.connect === 'function') {
+            try {
+                await this.client.connect();
+            } catch (err: any) {
+                const msg = err?.message || 'Agent disconnected';
+                this.failClosed(ticket, `Agent disconnected. Submission blocked (${msg}).`);
+                return false;
+            }
+        }
+
+        if (!this.client.isConnected()) {
+            this.failClosed(ticket, 'Agent disconnected. Submission blocked.');
+            return false;
+        }
+
+        return true;
+    }
+
+    private verifyModelAndProviderStability(
+        ticket: DispatchTicket,
+        currentModelInfo?: { modelId: string; modelVendor: string },
+        currentServiceId?: string
+    ): boolean {
+        if (currentServiceId !== undefined && currentServiceId !== ticket.targetService) {
+            ticket.state = 'INVALIDATED';
+            this.currentBanner = {
+                type: 'Block',
+                title: 'Submission Cancelled (Provider Changed)',
+                message:
+                    'Target AI provider changed while awaiting confirmation. Inspection discarded.',
+            };
+            return false;
+        }
+
+        if (ticket.modelId && currentModelInfo) {
+            if (
+                currentModelInfo.modelId !== ticket.modelId ||
+                (ticket.modelVendor && currentModelInfo.modelVendor !== ticket.modelVendor)
+            ) {
+                ticket.state = 'INVALIDATED';
+                this.currentBanner = {
+                    type: 'Block',
+                    title: 'Submission Cancelled (Model Changed)',
+                    message:
+                        'Target language model changed while awaiting confirmation. Inspection discarded.',
+                };
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private failClosed(ticket: DispatchTicket, reason: string): void {

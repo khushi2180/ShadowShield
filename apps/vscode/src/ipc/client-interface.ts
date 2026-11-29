@@ -14,6 +14,7 @@ import {
  */
 export interface IIpcClient {
     isConnected(): boolean;
+    connect?(): Promise<void>;
     authenticate(token: string): Promise<AuthenticateResponse>;
     hello(extensionVersion: string): Promise<HelloResponse>;
     health(): Promise<HealthResponse>;
