@@ -150,10 +150,14 @@ export class VsCodeEnforcementController {
                 return ticket;
             }
 
+            if (this.isTicketInvalidated(ticket)) {
+                return ticket;
+            }
+
             // Step 1: Evaluate AI Access first (authoritative policy check)
             const accessResp = await this.client.evaluateAiAccess(serviceId, 'Policy');
 
-            if (ticket.state === 'INVALIDATED') {
+            if (this.isTicketInvalidated(ticket)) {
                 return ticket;
             }
 
@@ -198,11 +202,16 @@ export class VsCodeEnforcementController {
             );
             return ticket;
         } catch (err: any) {
+            if (this.isTicketInvalidated(ticket)) {
+                return ticket;
+            }
             const msg = err?.message || 'Inspection error';
             this.failClosed(ticket, `ShadowShield request failed: ${msg}`);
             return ticket;
         } finally {
-            this.isInspecting = false;
+            if (this.activeTicket === ticket) {
+                this.isInspecting = false;
+            }
         }
     }
 
@@ -294,6 +303,9 @@ export class VsCodeEnforcementController {
 
             return ticket;
         } catch (err: any) {
+            if (this.isTicketInvalidated(ticket)) {
+                return ticket;
+            }
             const msg = err?.message || 'DLP inspection failure';
             this.failClosed(ticket, `DLP inspection failed: ${msg}`);
             return ticket;
@@ -554,14 +566,27 @@ export class VsCodeEnforcementController {
     }
 
     public invalidateActiveTicket(reason: string): DispatchTicket | null {
+        const hadActiveOperation =
+            this.isInspecting ||
+            (this.activeTicket !== null &&
+                (this.activeTicket.state === 'PENDING' ||
+                    this.activeTicket.state === 'AUTHORIZED' ||
+                    this.activeTicket.state === 'DISPATCHING'));
+
         if (this.activeTicket && this.activeTicket.state !== 'CONSUMED') {
             this.activeTicket.state = 'INVALIDATED';
         }
-        this.currentBanner = {
-            type: 'Block',
-            title: 'Submission Cancelled',
-            message: reason,
-        };
+
+        if (hadActiveOperation) {
+            this.currentBanner = {
+                type: 'Block',
+                title: 'Submission Cancelled',
+                message: reason,
+            };
+        } else {
+            this.currentBanner = { type: 'None' };
+        }
+
         this.isInspecting = false;
         return this.activeTicket;
     }
@@ -634,6 +659,10 @@ export class VsCodeEnforcementController {
         }
 
         return true;
+    }
+
+    private isTicketInvalidated(ticket: DispatchTicket): boolean {
+        return ticket.state === 'INVALIDATED';
     }
 
     private failClosed(ticket: DispatchTicket, reason: string): void {

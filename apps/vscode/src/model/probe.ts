@@ -111,14 +111,20 @@ export class LmCapabilityProbe {
                     consentObserved = 'Granted';
                     facts.push('User consent granted and model request initiated');
 
-                    // Read chunks if response.text is an async iterable
+                    // Read chunks by evaluating response.text getter strictly once
                     let collectedText = '';
-                    if (response && response.text && Symbol.asyncIterator in response.text) {
-                        for await (const chunk of response.text) {
-                            collectedText += chunk;
+                    const textStream = response?.text;
+                    if (typeof textStream === 'string') {
+                        collectedText = textStream;
+                    } else if (
+                        textStream &&
+                        typeof textStream[Symbol.asyncIterator] === 'function'
+                    ) {
+                        for await (const chunk of textStream) {
+                            if (typeof chunk === 'string') {
+                                collectedText += chunk;
+                            }
                         }
-                    } else if (typeof response?.text === 'string') {
-                        collectedText = response.text;
                     }
                     probeOutput = collectedText || '[Response received with empty text]';
                     facts.push(`Model responded with output length: ${probeOutput.length}`);

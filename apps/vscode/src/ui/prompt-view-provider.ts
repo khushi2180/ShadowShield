@@ -30,6 +30,8 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
     private isDisposed = false;
     private isSubmitting = false;
     private isProceeding = false;
+    private viewSessionId = 0;
+    private activeDispatchCancellation: { cancel: () => void } | null = null;
     private modelChangeSubscription?: { dispose: () => void };
 
     constructor(
@@ -51,14 +53,15 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    public resolveWebviewView(
-        webviewView: vscode.WebviewView,
-        _context: vscode.WebviewViewResolveContext,
-        _token: vscode.CancellationToken
-    ): void {
-        this.isDisposed = false;
-        this.disposeModelSubscription();
-        this.controller.invalidateActiveTicket('Webview reloaded');
+    private resetSessionLifecycle(invalidationReason: string, discoveryStatus: WebviewState['modelDiscoveryStatus']): void {
+        this.viewSessionId++;
+        if (this.activeDispatchCancellation) {
+            this.activeDispatchCancellation.cancel();
+            this.activeDispatchCancellation = null;
+        }
+        this.isSubmitting = false;
+        this.isProceeding = false;
+        this.controller.invalidateActiveTicket(invalidationReason);
         this.state.promptText = '';
         this.state.selectedCode = undefined;
         this.state.activeFile = undefined;
@@ -67,12 +70,22 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
         this.state.selectedModelId = undefined;
         this.state.selectedModelVendor = undefined;
         this.state.availableModels = [];
-        this.state.modelDiscoveryStatus = 'loading';
+        this.state.modelDiscoveryStatus = discoveryStatus;
         this.state.modelDiscoveryError = undefined;
         this.state.discoveryGeneration++;
-        this.state.banner = { type: 'None' };
+        this.state.banner = this.controller.getBanner();
         this.state.isInspecting = false;
         this.state.lastResponse = undefined;
+    }
+
+    public resolveWebviewView(
+        webviewView: vscode.WebviewView,
+        _context: vscode.WebviewViewResolveContext,
+        _token: vscode.CancellationToken
+    ): void {
+        this.isDisposed = false;
+        this.disposeModelSubscription();
+        this.resetSessionLifecycle('Webview reloaded', 'loading');
 
         this.view = webviewView;
 
@@ -125,33 +138,12 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
     public handleDisposal(): void {
         this.isDisposed = true;
         this.disposeModelSubscription();
-        this.controller.invalidateActiveTicket('Webview disposed');
-        this.state.promptText = '';
-        this.state.selectedCode = undefined;
-        this.state.activeFile = undefined;
-        this.state.languageId = undefined;
-        this.state.selectedModelId = undefined;
-        this.state.selectedModelVendor = undefined;
-        this.state.availableModels = [];
-        this.state.modelDiscoveryStatus = 'idle';
-        this.state.modelDiscoveryError = undefined;
-        this.state.discoveryGeneration++;
-        this.state.banner = { type: 'None' };
-        this.state.isInspecting = false;
+        this.resetSessionLifecycle('Webview disposed', 'idle');
         this.view = undefined;
     }
 
     public resetSession(): void {
-        this.controller.invalidateActiveTicket('Session reset');
-        this.state.promptText = '';
-        this.state.selectedCode = undefined;
-        this.state.activeFile = undefined;
-        this.state.languageId = undefined;
-        this.state.selectedModelId = undefined;
-        this.state.selectedModelVendor = undefined;
-        this.state.banner = { type: 'None' };
-        this.state.isInspecting = false;
-        this.state.lastResponse = undefined;
+        this.resetSessionLifecycle('Session reset', this.state.modelDiscoveryStatus);
         this.updateView();
     }
 
@@ -308,12 +300,81 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
         this.view.webview.html = getWebviewHtml(this.state);
     }
 
+    private createFallbackCancellationTokenSource(): {
+        token: {
+            isCancellationRequested: boolean;
+            onCancellationRequested: (listener: (e?: any) => any) => { dispose: () => void };
+        };
+        cancel: () => void;
+        dispose: () => void;
+    } {
+        let cancelled = false;
+        const listeners = new Set<(e?: any) => any>();
+        return {
+            token: {
+                get isCancellationRequested() {
+                    return cancelled;
+                },
+                onCancellationRequested: (listener: (e?: any) => any) => {
+                    if (cancelled) {
+                        try {
+                            listener();
+                        } catch (_) {}
+                        return { dispose: () => {} };
+                    }
+                    listeners.add(listener);
+                    return {
+                        dispose: () => {
+                            listeners.delete(listener);
+                        },
+                    };
+                },
+            },
+            cancel: () => {
+                if (cancelled) return;
+                cancelled = true;
+                for (const listener of Array.from(listeners)) {
+                    try {
+                        listener();
+                    } catch (_) {}
+                }
+                listeners.clear();
+            },
+            dispose: () => {
+                listeners.clear();
+            },
+        };
+    }
+
     /**
      * Re-resolves the exact target model from vscode.lm immediately prior to sendRequest()
      * and validates the AUTHORIZED ticket before dispatching.
      */
     public async executeDispatch(ticket: DispatchTicket, _targetModel?: any): Promise<void> {
+        const sessionEpoch = this.viewSessionId;
+        const cts =
+            typeof this.vscodeRef?.CancellationTokenSource === 'function'
+                ? new this.vscodeRef.CancellationTokenSource()
+                : this.createFallbackCancellationTokenSource();
+        const dispatchToken = cts.token;
+        const cancelHandle = {
+            cancel: () => {
+                try {
+                    cts.cancel();
+                } catch (_) {}
+            },
+        };
+        this.activeDispatchCancellation = cancelHandle;
+
         try {
+            if (
+                this.isDisposed ||
+                sessionEpoch !== this.viewSessionId ||
+                dispatchToken?.isCancellationRequested
+            ) {
+                return;
+            }
+
             if (
                 this.state.selectedModelId &&
                 ticket.modelId &&
@@ -330,6 +391,14 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 ticket.modelId
             );
 
+            if (
+                this.isDisposed ||
+                sessionEpoch !== this.viewSessionId ||
+                dispatchToken?.isCancellationRequested
+            ) {
+                return;
+            }
+
             this.controller.validateTicketBeforeDispatch(
                 ticket.id,
                 this.state.promptText,
@@ -341,9 +410,15 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
 
             const result = await ControlledDispatcher.dispatchToModel(ticket, freshTarget.model, {
                 vscodeRef: this.vscodeRef,
+                cancellationToken: dispatchToken,
             });
 
-            if (result.success && result.output) {
+            // Drop late asynchronous responses from a superseded or disposed webview session
+            if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                return;
+            }
+
+            if (result.success && typeof result.output === 'string') {
                 this.state.lastResponse = result.output;
                 this.controller.setBanner({
                     type: 'Allow',
@@ -358,6 +433,9 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 });
             }
         } catch (err: any) {
+            if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                return;
+            }
             if (ticket.state !== 'CONSUMED') {
                 this.controller.invalidateActiveTicket(
                     err?.message || 'Pre-dispatch model verification failed.'
@@ -368,6 +446,13 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 title: 'Protection Unavailable (Fail Closed)',
                 message: err?.message || 'Error during language model dispatch.',
             });
+        } finally {
+            if (this.activeDispatchCancellation === cancelHandle) {
+                this.activeDispatchCancellation = null;
+            }
+            if (typeof cts?.dispose === 'function') {
+                cts.dispose();
+            }
         }
     }
 
@@ -483,6 +568,7 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                     return;
                 }
 
+                const sessionEpoch = this.viewSessionId;
                 this.isSubmitting = true;
                 try {
                     const requestedService =
@@ -515,9 +601,15 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                             this.vscodeRef,
                             intendedModelId
                         );
+                        if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                            return;
+                        }
                         this.state.selectedModelId = verifiedTarget.modelId;
                         this.state.selectedModelVendor = verifiedTarget.vendor;
                     } catch (err: any) {
+                        if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                            return;
+                        }
                         this.controller.setBanner({
                             type: 'Disconnected',
                             title: 'Protection Unavailable (Fail Closed)',
@@ -535,19 +627,30 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                             { modelId: verifiedTarget.modelId, modelVendor: verifiedTarget.vendor }
                         );
 
+                        if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                            return;
+                        }
+
                         if (this.autoDispatch && ticket.state === 'AUTHORIZED') {
                             await this.executeDispatch(ticket, verifiedTarget.model);
                         }
                     } catch (err: any) {
+                        if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                            return;
+                        }
                         this.controller.setBanner({
                             type: 'Disconnected',
                             title: 'Submission Error',
                             message: err?.message || 'Submission error',
                         });
                     }
-                    this.updateView();
+                    if (!this.isDisposed && sessionEpoch === this.viewSessionId) {
+                        this.updateView();
+                    }
                 } finally {
-                    this.isSubmitting = false;
+                    if (sessionEpoch === this.viewSessionId) {
+                        this.isSubmitting = false;
+                    }
                 }
                 break;
             }
@@ -584,6 +687,7 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 if (this.isProceeding || this.controller.isBusy()) {
                     return;
                 }
+                const sessionEpoch = this.viewSessionId;
                 this.isProceeding = true;
                 try {
                     const ticket = this.controller.getActiveTicket();
@@ -603,6 +707,10 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                                 currentSelectedModelId
                             );
 
+                            if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                                return;
+                            }
+
                             const updatedTicket = await this.controller.handleCoachProceed(
                                 ticket.id,
                                 currentPrompt,
@@ -611,10 +719,17 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                                 this.state.selectedService
                             );
 
+                            if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                                return;
+                            }
+
                             if (this.autoDispatch && updatedTicket.state === 'AUTHORIZED') {
                                 await this.executeDispatch(updatedTicket, verifiedTarget.model);
                             }
                         } catch (err: any) {
+                            if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                                return;
+                            }
                             this.controller.invalidateActiveTicket(
                                 err?.message || 'Coach proceed failed model validation'
                             );
@@ -625,9 +740,13 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                             });
                         }
                     }
-                    this.updateView();
+                    if (!this.isDisposed && sessionEpoch === this.viewSessionId) {
+                        this.updateView();
+                    }
                 } finally {
-                    this.isProceeding = false;
+                    if (sessionEpoch === this.viewSessionId) {
+                        this.isProceeding = false;
+                    }
                 }
                 break;
             }
@@ -645,6 +764,7 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                 if (this.isProceeding || this.controller.isBusy()) {
                     return;
                 }
+                const sessionEpoch = this.viewSessionId;
                 this.isProceeding = true;
                 try {
                     const ticket = this.controller.getActiveTicket();
@@ -663,6 +783,10 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                                 currentSelectedModelId
                             );
 
+                            if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                                return;
+                            }
+
                             const updatedTicket = this.controller.handleRedactProceed(
                                 ticket.id,
                                 this.state.promptText,
@@ -671,10 +795,17 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                                 this.state.selectedService
                             );
 
+                            if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                                return;
+                            }
+
                             if (this.autoDispatch && updatedTicket.state === 'AUTHORIZED') {
                                 await this.executeDispatch(updatedTicket, verifiedTarget.model);
                             }
                         } catch (err: any) {
+                            if (this.isDisposed || sessionEpoch !== this.viewSessionId) {
+                                return;
+                            }
                             this.controller.invalidateActiveTicket(
                                 err?.message || 'Redact proceed failed model validation'
                             );
@@ -685,9 +816,13 @@ export class PromptViewProvider implements vscode.WebviewViewProvider {
                             });
                         }
                     }
-                    this.updateView();
+                    if (!this.isDisposed && sessionEpoch === this.viewSessionId) {
+                        this.updateView();
+                    }
                 } finally {
-                    this.isProceeding = false;
+                    if (sessionEpoch === this.viewSessionId) {
+                        this.isProceeding = false;
+                    }
                 }
                 break;
             }

@@ -311,4 +311,146 @@ describe('Maintenance Fix 2 — Copilot Response Stream Assembly & Rendering Int
         });
         expect(multilineHtml).toContain('<pre class="response-body">Line A\n  Indented Line B</pre>');
     });
+
+    it('11. evaluates VS Code side-effecting response.text getter strictly once without dropping chunks', async () => {
+        // Mirrors VS Code ExtHostLanguageModels LanguageModelChatResponse:
+        // each read of `response.text` attaches a new competing consumer to a shared stream queue.
+        let getterAccessCount = 0;
+
+        class SharedProducerQueue {
+            private waiters: Array<(res: IteratorResult<string>) => void> = [];
+            private buffer: Array<IteratorResult<string>> = [];
+            private ended = false;
+
+            public push(chunk: string) {
+                const res: IteratorResult<string> = { done: false, value: chunk };
+                const waiter = this.waiters.shift();
+                if (waiter) waiter(res);
+                else this.buffer.push(res);
+            }
+
+            public finish() {
+                this.ended = true;
+                const res: IteratorResult<string> = { done: true, value: undefined };
+                while (this.waiters.length > 0) {
+                    this.waiters.shift()!(res);
+                }
+            }
+
+            public next(): Promise<IteratorResult<string>> {
+                if (this.buffer.length > 0) {
+                    return Promise.resolve(this.buffer.shift()!);
+                }
+                if (this.ended) {
+                    return Promise.resolve({ done: true, value: undefined });
+                }
+                return new Promise((resolve) => this.waiters.push(resolve));
+            }
+        }
+
+        const makeVsCodeLikeModel = (chunks: string[]) => ({
+            id: 'gpt-4o-mini',
+            name: 'GPT-4o mini',
+            vendor: 'copilot',
+            family: 'gpt-4o-mini',
+            sendRequest: vi.fn(async () => {
+                const queue = new SharedProducerQueue();
+                // Emit chunks asynchronously after response object returns
+                void (async () => {
+                    for (const ch of chunks) {
+                        await new Promise((r) => setTimeout(r, 3));
+                        queue.push(ch);
+                    }
+                    queue.finish();
+                })();
+
+                return {
+                    get text() {
+                        getterAccessCount++;
+                        // Each getter access starts a background consumer competing on `queue`,
+                        // matching VS Code's `n.map(...).coalesce()` queueMicrotask behavior.
+                        const derivedQueue = new SharedProducerQueue();
+                        queueMicrotask(async () => {
+                            while (true) {
+                                const item = await queue.next();
+                                if (item.done) {
+                                    derivedQueue.finish();
+                                    break;
+                                }
+                                derivedQueue.push(item.value);
+                            }
+                        });
+                        return {
+                            [Symbol.asyncIterator]() {
+                                return { next: () => derivedQueue.next() };
+                            },
+                        };
+                    },
+                };
+            }),
+        });
+
+        // Test A: "TEST" + " SUCCESS" + "FUL" must NOT degrade into "FUL"
+        getterAccessCount = 0;
+        const modelA = makeVsCodeLikeModel(['TEST', ' SUCCESS', 'FUL']);
+        const ticketA = await controller.startSubmission(
+            'Reply with exactly: TEST SUCCESSFUL',
+            undefined,
+            'github_copilot',
+            { modelId: 'gpt-4o-mini', modelVendor: 'copilot' }
+        );
+        const resA = await ControlledDispatcher.dispatchToModel(ticketA, modelA);
+        expect(getterAccessCount).toBe(1);
+        expect(resA.success).toBe(true);
+        expect(resA.output).toBe('TEST SUCCESSFUL');
+        expect(resA.streamStats).toEqual({ fragmentCount: 3, charCount: 15 });
+
+        // Test B: multi-word response must preserve every word and space
+        getterAccessCount = 0;
+        const modelB = makeVsCodeLikeModel(['ALPHA ', 'BRAVO ', 'CHARLIE ', 'DELTA ', 'ECHO']);
+        const ticketB = await controller.startSubmission(
+            'Reply with exactly: ALPHA BRAVO CHARLIE DELTA ECHO',
+            undefined,
+            'github_copilot',
+            { modelId: 'gpt-4o-mini', modelVendor: 'copilot' }
+        );
+        const resB = await ControlledDispatcher.dispatchToModel(ticketB, modelB);
+        expect(getterAccessCount).toBe(1);
+        expect(resB.success).toBe(true);
+        expect(resB.output).toBe('ALPHA BRAVO CHARLIE DELTA ECHO');
+        expect(resB.streamStats).toEqual({ fragmentCount: 5, charCount: 30 });
+    });
+
+    it('12. mid-stream cancellation consumes ticket cleanly and prevents partial response display', async () => {
+        const token = { isCancellationRequested: false };
+        const model = {
+            id: 'gpt-4o-mini',
+            name: 'GPT-4o mini',
+            vendor: 'copilot',
+            family: 'gpt-4o-mini',
+            sendRequest: vi.fn(async () => ({
+                text: (async function* () {
+                    yield 'First ';
+                    token.isCancellationRequested = true;
+                    yield 'Second';
+                })(),
+            })),
+        };
+
+        const ticket = await controller.startSubmission(
+            NEUTRAL_PROMPT_1,
+            undefined,
+            'github_copilot',
+            { modelId: 'gpt-4o-mini', modelVendor: 'copilot' }
+        );
+
+        const result = await ControlledDispatcher.dispatchToModel(ticket, model, {
+            cancellationToken: token,
+        });
+
+        expect(result.success).toBe(false);
+        expect(result.error).toContain('cancelled during streaming');
+        expect(ticket.state).toBe('CONSUMED');
+        expect(model.sendRequest).toHaveBeenCalledTimes(1);
+    });
 });

@@ -827,3 +827,81 @@ fn test_20_v1_native_messaging_compatibility() {
         Some("[REDACTED:PAYMENT_CARD_NUMBER]".to_string())
     );
 }
+
+// -----------------------------------------------------------------------------
+// Test 21: github_copilot explicitly approved under policy while DLP stays active
+// -----------------------------------------------------------------------------
+#[test]
+fn test_21_github_copilot_approved_with_full_dlp_and_unknown_isolation() {
+    let test_dir = TestDirGuard::new("t21_copilot_policy_dlp");
+    let (server, token, socket_path) = start_test_server(test_dir.path());
+    let shutdown_handle = server.shutdown_handle();
+    let server_handle = thread::spawn(move || server.run());
+    thread::sleep(Duration::from_millis(50));
+
+    let mut client = IpcClient::connect(&socket_path).expect("connect");
+    assert!(client.authenticate(&token).expect("auth"));
+    client.hello("1.0.0", 1).expect("hello");
+
+    // 1. github_copilot evaluates to Allow in Policy mode (no Coach review)
+    let eval_copilot = client
+        .evaluate_ai_access("github_copilot", AiAccessMode::Policy)
+        .expect("eval github_copilot");
+    assert_eq!(
+        eval_copilot.classification,
+        AiServiceClassification::Approved
+    );
+    assert_eq!(eval_copilot.decision, AiAccessDecision::Allow);
+    assert_eq!(eval_copilot.reason, AiAccessReason::ApprovedService);
+
+    // 2. Unknown service continues to require Coach review in Policy mode
+    let eval_unknown = client
+        .evaluate_ai_access("unlisted_vendor_ai", AiAccessMode::Policy)
+        .expect("eval unknown");
+    assert_eq!(
+        eval_unknown.classification,
+        AiServiceClassification::Unknown
+    );
+    assert_eq!(eval_unknown.decision, AiAccessDecision::Coach);
+    assert_eq!(eval_unknown.reason, AiAccessReason::UnknownService);
+
+    // 3. Approved github_copilot prompts still enforce all DLP actions
+    let clean = client
+        .inspect(
+            "VSCode",
+            "github_copilot",
+            "Explain binary search in two complete sentences.",
+        )
+        .expect("inspect clean");
+    assert_eq!(clean.action, PolicyAction::Allow);
+
+    let coach = client
+        .inspect(
+            "VSCode",
+            "github_copilot",
+            "Contact bob@example.com for access",
+        )
+        .expect("inspect coach");
+    assert_eq!(coach.action, PolicyAction::Coach);
+
+    let redact = client
+        .inspect("VSCode", "github_copilot", "card: 4111 1111 1111 1111")
+        .expect("inspect redact");
+    assert_eq!(redact.action, PolicyAction::Redact);
+    assert_eq!(
+        redact.sanitized_content,
+        Some("card: [REDACTED:PAYMENT_CARD_NUMBER]".to_string())
+    );
+
+    let block = client
+        .inspect(
+            "VSCode",
+            "github_copilot",
+            "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg\n-----END PRIVATE KEY-----",
+        )
+        .expect("inspect block");
+    assert_eq!(block.action, PolicyAction::Block);
+
+    shutdown_handle.shutdown();
+    server_handle.join().expect("join");
+}
