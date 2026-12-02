@@ -2,12 +2,18 @@ import * as vscode from 'vscode';
 import { DispatchTicket } from '../controller/types';
 import { ModelSelector } from './model-selector';
 
+export interface DispatchStreamStats {
+    fragmentCount: number;
+    charCount: number;
+}
+
 export interface DispatchResult {
     success: boolean;
     destinationService: string;
     transmittedContent: string;
     output?: string;
     error?: string;
+    streamStats?: DispatchStreamStats;
 }
 
 export interface ModelDispatchOptions {
@@ -127,17 +133,23 @@ export class ControlledDispatcher {
                 options?.cancellationToken
             );
 
+            // Access response.text exactly once: in VS Code LanguageModelChatResponse,
+            // `text` is a getter that constructs a new mapped async stream per property read.
             let outputText = '';
-            if (response?.text) {
-                if (typeof response.text[Symbol.asyncIterator] === 'function') {
-                    for await (const chunk of response.text) {
-                        if (options?.cancellationToken?.isCancellationRequested) {
-                            throw new Error('Operation was cancelled during streaming');
-                        }
-                        outputText += chunk;
+            let fragmentCount = 0;
+            const textStream = response?.text;
+            if (typeof textStream === 'string') {
+                outputText = textStream;
+                fragmentCount = textStream.length > 0 ? 1 : 0;
+            } else if (textStream && typeof textStream[Symbol.asyncIterator] === 'function') {
+                for await (const chunk of textStream) {
+                    if (options?.cancellationToken?.isCancellationRequested) {
+                        throw new Error('Operation was cancelled during streaming');
                     }
-                } else if (typeof response.text === 'string') {
-                    outputText = response.text;
+                    if (typeof chunk === 'string') {
+                        outputText += chunk;
+                        fragmentCount++;
+                    }
                 }
             }
 
@@ -149,6 +161,10 @@ export class ControlledDispatcher {
                 destinationService: ticket.targetService,
                 transmittedContent: contentToSend,
                 output: outputText,
+                streamStats: {
+                    fragmentCount,
+                    charCount: outputText.length,
+                },
             };
         } catch (err: any) {
             // Immediately transition to CONSUMED so ticket cannot be retried or replayed

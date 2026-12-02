@@ -106,4 +106,37 @@ describe('LmCapabilityProbe — Language Model Capability Detection', () => {
         expect(result.consentObserved).toBe('Unavailable');
         expect(result.assumptions.some((a) => a.includes('No language models are registered'))).toBe(true);
     });
+
+    it('reads side-effecting response.text getter strictly once during probe', async () => {
+        let getterReads = 0;
+        const mockModel = {
+            id: 'gpt-4o-mini',
+            name: 'GPT-4o mini',
+            vendor: 'copilot',
+            family: 'gpt-4o-mini',
+            maxInputTokens: 64000,
+            sendRequest: vi.fn(async () => ({
+                get text() {
+                    getterReads++;
+                    return (async function* () {
+                        yield 'O';
+                        yield 'K';
+                    })();
+                },
+            })),
+        };
+
+        const fakeVsCode = {
+            version: '1.117.0',
+            lm: { selectChatModels: vi.fn(async () => [mockModel]) },
+            LanguageModelChatMessage: { User: (text: string) => ({ role: 1, content: text }) },
+            CancellationTokenSource: class {
+                token = {};
+            },
+        };
+
+        const result = await LmCapabilityProbe.probe(fakeVsCode);
+        expect(getterReads).toBe(1);
+        expect(result.probeOutput).toBe('OK');
+    });
 });
