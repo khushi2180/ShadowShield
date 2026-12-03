@@ -11,6 +11,37 @@ export type TicketState =
 
 export type CoachReason = 'AiAccess' | 'DataProtection';
 
+export type ConversationRole = 'user' | 'assistant';
+
+export type ConversationMessageStatus = 'authorized' | 'redacted' | 'complete' | 'failed';
+
+export interface OutboundChatMessage {
+    role: ConversationRole;
+    content: string;
+}
+
+export interface ConversationMessage {
+    id: string;
+    role: ConversationRole;
+    content: string;
+    createdAt: number;
+    status: ConversationMessageStatus;
+    wasRedacted?: boolean;
+    errorNote?: string;
+}
+
+export interface ConversationContext {
+    conversationId: string;
+    sessionGeneration: number;
+    priorMessages: OutboundChatMessage[];
+    maxModelInputBytes?: number;
+}
+
+export interface MultiTurnRedactionUpdate {
+    priorSanitizedMessages: string[];
+    currentTurnContent: string;
+}
+
 export interface DispatchTicket {
     id: string;
     contentHash: string;
@@ -18,6 +49,12 @@ export interface DispatchTicket {
     state: TicketState;
     rawContent: string;
     authorizedContent?: string;
+    authorizedMessages?: OutboundChatMessage[];
+    authorizedPayloadHash?: string;
+    payloadHash?: string;
+    conversationId?: string;
+    sessionGeneration?: number;
+    redactionUpdate?: MultiTurnRedactionUpdate;
     action?: 'Allow' | 'Coach' | 'Redact' | 'Block';
     coachReason?: CoachReason;
     createdAt: number;
@@ -75,6 +112,12 @@ export interface WebviewModelOption {
 
 export type ModelDiscoveryStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error';
 
+export type OperationPhase =
+    | 'idle'
+    | 'inspecting'
+    | 'waiting_for_confirmation'
+    | 'dispatching';
+
 export type WebviewIncomingMessage =
     | { type: 'submit'; prompt: string; serviceId?: string; modelId?: string }
     | { type: 'modelSelectionChanged'; modelId: string; prompt?: string }
@@ -89,7 +132,12 @@ export type WebviewIncomingMessage =
     | { type: 'coachProceed'; prompt?: string; modelId?: string }
     | { type: 'redactCancel' }
     | { type: 'redactProceed'; prompt?: string; modelId?: string }
-    | { type: 'clearBanner' };
+    | { type: 'clearBanner' }
+    | { type: 'newChat' }
+    | { type: 'clearConversation' }
+    | { type: 'cancelOperation' }
+    | { type: 'copyText'; text: string }
+    | { type: 'copyResponse'; turnId?: string };
 
 export type WebviewOutgoingMessage =
     | {
@@ -106,6 +154,15 @@ export type WebviewOutgoingMessage =
           reason: string;
       };
 
+export interface ConversationUiTurn {
+    id: string;
+    role: ConversationRole;
+    content: string;
+    status: ConversationMessageStatus;
+    wasRedacted?: boolean;
+    errorNote?: string;
+}
+
 export interface WebviewState {
     promptText: string;
     selectedCode?: string;
@@ -121,4 +178,8 @@ export interface WebviewState {
     banner: BannerState;
     isInspecting: boolean;
     lastResponse?: string;
+    conversationId?: string;
+    conversationMessages?: ConversationUiTurn[];
+    agentConnected?: boolean;
+    operationPhase?: OperationPhase;
 }

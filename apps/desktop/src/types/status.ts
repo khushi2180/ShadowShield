@@ -24,10 +24,12 @@ export interface DesktopStatusSnapshot {
   description: string;
   agentVersion: string;
   protocolVersion: number;
+  ipcConnected: boolean;
   inspectionEngineAvailable: boolean;
   browserProtection: ProtectionScopeValue;
   ideProtection: ProtectionScopeValue;
   lastCheckedIso: string;
+  lastSuccessfulPollIso: string | null;
   events: OperationalEvent[];
 }
 

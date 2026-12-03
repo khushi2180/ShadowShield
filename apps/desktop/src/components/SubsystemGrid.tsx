@@ -54,13 +54,32 @@ export const SubsystemGrid: React.FC<SubsystemGridProps> = ({ snapshot }) => {
         </div>
 
         <div className="ss-tile">
+          <span className="ss-tile-label">Authenticated IPC</span>
+          <span
+            className={`ss-tile-value ${
+              snapshot.state === 'Stale'
+                ? 'ss-tone-warn'
+                : snapshot.ipcConnected
+                  ? 'ss-tone-ok'
+                  : 'ss-tone-off'
+            }`}
+          >
+            {snapshot.state === 'Stale'
+              ? 'Timed Out'
+              : snapshot.ipcConnected
+                ? 'Authenticated'
+                : 'Disconnected'}
+          </span>
+        </div>
+
+        <div className="ss-tile">
           <span className="ss-tile-label">Browser Protection</span>
           <span className="ss-tile-value ss-tone-neutral">
             {PROTECTION_UNMONITORED_LABEL}
           </span>
         </div>
 
-        <div className="ss-tile">
+        <div className="ss-tile ss-tile--wide">
           <span className="ss-tile-label">IDE Protection</span>
           <span className="ss-tile-value ss-tone-neutral">
             {PROTECTION_UNMONITORED_LABEL}

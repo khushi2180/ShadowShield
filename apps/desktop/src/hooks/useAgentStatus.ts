@@ -27,10 +27,12 @@ function createInitialSnapshot(): DesktopStatusSnapshot {
     description: meta.description,
     agentVersion: 'unknown',
     protocolVersion: IPC_CONSTANTS.PROTOCOL_VERSION,
+    ipcConnected: false,
     inspectionEngineAvailable: false,
     browserProtection: PROTECTION_UNMONITORED_LABEL,
     ideProtection: PROTECTION_UNMONITORED_LABEL,
     lastCheckedIso: new Date(0).toISOString(),
+    lastSuccessfulPollIso: null,
     events: [],
   };
 }
@@ -45,6 +47,7 @@ export function useAgentStatus({
   const inFlightRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
   const abortRef = useRef<AbortController | null>(null);
+  const lastSuccessIsoRef = useRef<string | null>(null);
 
   const runPoll = useCallback(async () => {
     if (inFlightRef.current || !mountedRef.current) {
@@ -84,6 +87,7 @@ export function useAgentStatus({
             agentVersion: 'unknown',
             events,
             now: new Date(),
+            lastSuccessfulPollIso: lastSuccessIsoRef.current,
           }),
         );
       } else {
@@ -94,6 +98,10 @@ export function useAgentStatus({
             : result.res.health.inspection_engine_available
               ? 'Online'
               : 'Degraded';
+        const now = new Date();
+        if (nextState === 'Online' || nextState === 'Degraded') {
+          lastSuccessIsoRef.current = now.toISOString();
+        }
         const events = service.getEvents(nextState);
         setSnapshot(
           buildStatusSnapshot({
@@ -102,7 +110,8 @@ export function useAgentStatus({
             health: result.res.health,
             agentVersion: result.res.agentVersion,
             events,
-            now: new Date(),
+            now,
+            lastSuccessfulPollIso: lastSuccessIsoRef.current,
           }),
         );
       }
@@ -122,6 +131,7 @@ export function useAgentStatus({
           agentVersion: 'unknown',
           events,
           now: new Date(),
+          lastSuccessfulPollIso: lastSuccessIsoRef.current,
         }),
       );
     } finally {
