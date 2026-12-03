@@ -24,6 +24,10 @@ const LOCK_UN: i32 = 8;
 #[cfg(unix)]
 extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
     fn geteuid() -> u32;
 }
 

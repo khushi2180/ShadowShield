@@ -2,11 +2,6 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 
 extern "C" {
-    fn getpeereid(
-        fildes: std::os::raw::c_int,
-        euid: *mut u32,
-        egid: *mut u32,
-    ) -> std::os::raw::c_int;
     fn geteuid() -> u32;
     fn getuid() -> u32;
     fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
@@ -23,6 +18,32 @@ extern "C" {
     ) -> std::os::raw::c_int;
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+extern "C" {
+    fn getpeereid(
+        fildes: std::os::raw::c_int,
+        euid: *mut u32,
+        egid: *mut u32,
+    ) -> std::os::raw::c_int;
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn getsockopt(
+        sockfd: std::os::raw::c_int,
+        level: std::os::raw::c_int,
+        optname: std::os::raw::c_int,
+        optval: *mut std::os::raw::c_void,
+        optlen: *mut u32,
+    ) -> std::os::raw::c_int;
+}
+
 pub const LOCK_EX: std::os::raw::c_int = 2;
 pub const LOCK_NB: std::os::raw::c_int = 4;
 pub const LOCK_UN: std::os::raw::c_int = 8;
@@ -33,7 +54,29 @@ pub const SIG_DFL: usize = 0;
 
 pub const F_GETFL: std::os::raw::c_int = 3;
 pub const F_SETFL: std::os::raw::c_int = 4;
-pub const O_NONBLOCK: std::os::raw::c_int = 4;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub const O_NONBLOCK: std::os::raw::c_int = 0x0004;
+
+// Linux <asm-generic/fcntl.h> defines O_NONBLOCK as octal 04000 (0x0800), unlike BSD/macOS (4).
+#[cfg(target_os = "linux")]
+pub const O_NONBLOCK: std::os::raw::c_int = 0o4000;
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux"
+)))]
+compile_error!("Unsupported Unix platform for ShadowShield IPC sys constants");
 
 pub fn create_pipe() -> io::Result<(std::os::raw::c_int, std::os::raw::c_int)> {
     let mut fds = [0 as std::os::raw::c_int; 2];
@@ -98,12 +141,57 @@ pub fn send_signal(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> io::Re
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
 pub fn peer_credentials<F: AsRawFd>(fd: &F) -> io::Result<(u32, u32)> {
     let mut euid: u32 = 0;
     let mut egid: u32 = 0;
     let res = unsafe { getpeereid(fd.as_raw_fd(), &mut euid, &mut egid) };
     if res == 0 {
         Ok((euid, egid))
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn peer_credentials<F: AsRawFd>(fd: &F) -> io::Result<(u32, u32)> {
+    #[repr(C)]
+    struct LinuxUcred {
+        pid: std::os::raw::c_int,
+        uid: u32,
+        gid: u32,
+    }
+    const SOL_SOCKET: std::os::raw::c_int = 1;
+    const SO_PEERCRED: std::os::raw::c_int = 17;
+
+    let mut cred = LinuxUcred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<LinuxUcred>() as u32;
+    let res = unsafe {
+        getsockopt(
+            fd.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            (&mut cred as *mut LinuxUcred).cast(),
+            &mut len,
+        )
+    };
+    if res == 0 && len as usize == std::mem::size_of::<LinuxUcred>() {
+        Ok((cred.uid, cred.gid))
+    } else if res == 0 {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unexpected SO_PEERCRED length",
+        ))
     } else {
         Err(io::Error::last_os_error())
     }
@@ -123,5 +211,24 @@ pub fn file_lock<F: AsRawFd>(fd: &F, operation: std::os::raw::c_int) -> io::Resu
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn peer_credentials_matches_current_euid_and_nonblocking_works() {
+        let (a, _b) = UnixStream::pair().expect("unix pair");
+        let (euid, _egid) = peer_credentials(&a).expect("peer credentials");
+        assert_eq!(euid, current_euid());
+
+        let (rfd, wfd) = create_pipe().expect("pipe");
+        let nb_res = set_nonblocking(wfd);
+        let _ = close_fd(rfd);
+        let _ = close_fd(wfd);
+        nb_res.expect("set_nonblocking should succeed");
     }
 }
