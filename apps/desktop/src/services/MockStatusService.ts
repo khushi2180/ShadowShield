@@ -159,6 +159,7 @@ export function buildStatusSnapshot(params: {
   agentVersion: string;
   events: OperationalEvent[];
   now: Date;
+  lastSuccessfulPollIso?: string | null;
 }): DesktopStatusSnapshot {
   const state = deriveAgentState({
     connected: params.connected,
@@ -166,6 +167,8 @@ export function buildStatusSnapshot(params: {
     health: params.health,
   });
   const meta = STATUS_DISPLAY_MAP[state];
+  const isHealthy = state === 'Online' || state === 'Degraded';
+  const nowIso = params.now.toISOString();
 
   return {
     state,
@@ -173,10 +176,12 @@ export function buildStatusSnapshot(params: {
     description: meta.description,
     agentVersion: params.agentVersion,
     protocolVersion: params.health?.protocol_version ?? IPC_CONSTANTS.PROTOCOL_VERSION,
+    ipcConnected: Boolean(params.connected && !params.timedOut && isHealthy),
     inspectionEngineAvailable: Boolean(params.health?.inspection_engine_available && state === 'Online'),
     browserProtection: PROTECTION_UNMONITORED_LABEL,
     ideProtection: PROTECTION_UNMONITORED_LABEL,
-    lastCheckedIso: params.now.toISOString(),
+    lastCheckedIso: nowIso,
+    lastSuccessfulPollIso: isHealthy ? nowIso : (params.lastSuccessfulPollIso ?? null),
     events: params.events,
   };
 }

@@ -1,6 +1,14 @@
 import { IIpcClient } from '../ipc/client-interface';
+import { IPC_CONSTANTS } from '../ipc/framing';
 import { ModelSelector } from '../model/model-selector';
-import { BannerState, DispatchTicket } from './types';
+import {
+    CONVERSATION_LIMITS,
+    FramedConversationPayload,
+    computeConversationPayloadHash,
+    mapMultiTurnRedaction,
+    serializeFramedConversation
+} from './conversation';
+import { BannerState, ConversationContext, DispatchTicket, OutboundChatMessage } from './types';
 import { hashContent } from '../util/crypto';
 
 export class VsCodeEnforcementController {
@@ -9,6 +17,10 @@ export class VsCodeEnforcementController {
     private activeTicket: DispatchTicket | null = null;
     private currentBanner: BannerState = { type: 'None' };
     private isInspecting = false;
+    private framedPayloads = new Map<
+        string,
+        { framed: FramedConversationPayload; priorMessages: OutboundChatMessage[] }
+    >();
 
     constructor(client: IIpcClient) {
         this.client = client;
@@ -45,13 +57,14 @@ export class VsCodeEnforcementController {
     /**
      * Entrypoint for developer prompt submission.
      * Evaluates AI Access first, followed by DLP inspection if cleared.
-     * Binds immutable content snapshot and model identity to the created ticket.
+     * Binds immutable content snapshot, conversation payload hash, and model identity to the created ticket.
      */
     public async startSubmission(
         promptText: string,
         selectedCode?: string,
         serviceId: string = 'github_copilot',
-        modelInfo?: { modelId: string; modelVendor: string }
+        modelInfo?: { modelId: string; modelVendor: string },
+        conversationContext?: ConversationContext
     ): Promise<DispatchTicket> {
         if (this.isInspecting) {
             throw new Error('A security inspection is already in progress.');
@@ -60,6 +73,7 @@ export class VsCodeEnforcementController {
         // Invalidate any previously pending or authorized ticket on new submission
         if (this.activeTicket && this.activeTicket.state !== 'CONSUMED') {
             this.activeTicket.state = 'INVALIDATED';
+            this.framedPayloads.delete(this.activeTicket.id);
         }
 
         const trimmedPrompt = promptText.trim();
@@ -127,11 +141,83 @@ export class VsCodeEnforcementController {
 
         const fullSnapshot = promptText + (selectedCode ? '\n' + selectedCode : '');
         const contentHash = hashContent(fullSnapshot);
-
         const ticketId = `sub_${Date.now()}_${++this.ticketCounter}`;
+
+        const priorMessages = conversationContext?.priorMessages ?? [];
+        const outboundMessages: OutboundChatMessage[] = [
+            ...priorMessages,
+            { role: 'user', content: fullSnapshot }
+        ];
+
+        let framedPayload: FramedConversationPayload | undefined;
+        let payloadHash: string | undefined;
+
+        if (conversationContext) {
+            const effectiveLimit = Math.min(
+                CONVERSATION_LIMITS.MAX_OUTBOUND_PAYLOAD_BYTES,
+                IPC_CONSTANTS.MAX_FRAME_LENGTH_BYTES - 4096,
+                conversationContext.maxModelInputBytes && conversationContext.maxModelInputBytes > 0
+                    ? conversationContext.maxModelInputBytes
+                    : Number.POSITIVE_INFINITY
+            );
+
+            if (priorMessages.length > 0) {
+                framedPayload = serializeFramedConversation(outboundMessages);
+                if (framedPayload.totalBytes > effectiveLimit) {
+                    const failedTicket: DispatchTicket = {
+                        id: ticketId,
+                        contentHash,
+                        targetService: serviceId,
+                        state: 'INVALIDATED',
+                        rawContent: fullSnapshot,
+                        conversationId: conversationContext.conversationId,
+                        sessionGeneration: conversationContext.sessionGeneration,
+                        createdAt: Date.now(),
+                        modelId: modelInfo?.modelId,
+                        modelVendor: modelInfo?.modelVendor,
+                    };
+                    this.failClosed(
+                        failedTicket,
+                        'Conversation payload exceeds maximum inspection or model context limit; fail-closed.'
+                    );
+                    return failedTicket;
+                }
+            } else if (Buffer.byteLength(fullSnapshot, 'utf8') > effectiveLimit) {
+                const failedTicket: DispatchTicket = {
+                    id: ticketId,
+                    contentHash,
+                    targetService: serviceId,
+                    state: 'INVALIDATED',
+                    rawContent: fullSnapshot,
+                    conversationId: conversationContext.conversationId,
+                    sessionGeneration: conversationContext.sessionGeneration,
+                    createdAt: Date.now(),
+                    modelId: modelInfo?.modelId,
+                    modelVendor: modelInfo?.modelVendor,
+                };
+                this.failClosed(
+                    failedTicket,
+                    'Prompt payload exceeds maximum inspection or model context limit; fail-closed.'
+                );
+                return failedTicket;
+            }
+
+            payloadHash = computeConversationPayloadHash({
+                conversationId: conversationContext.conversationId,
+                sessionGeneration: conversationContext.sessionGeneration,
+                serviceId,
+                modelId: modelInfo?.modelId ?? '',
+                modelVendor: modelInfo?.modelVendor ?? '',
+                messages: outboundMessages,
+            });
+        }
+
         const ticket: DispatchTicket = {
             id: ticketId,
             contentHash,
+            payloadHash,
+            conversationId: conversationContext?.conversationId,
+            sessionGeneration: conversationContext?.sessionGeneration,
             targetService: serviceId,
             state: 'PENDING',
             rawContent: fullSnapshot,
@@ -141,6 +227,13 @@ export class VsCodeEnforcementController {
             modelVendor: modelInfo?.modelVendor,
             createdAt: Date.now(),
         };
+
+        if (framedPayload) {
+            this.framedPayloads.set(ticket.id, {
+                framed: framedPayload,
+                priorMessages: priorMessages.map((m) => ({ role: m.role, content: m.content })),
+            });
+        }
 
         this.activeTicket = ticket;
         this.isInspecting = true;
@@ -220,11 +313,14 @@ export class VsCodeEnforcementController {
      * Only called after AI Access is confirmed.
      */
     private async runDlpInspection(ticket: DispatchTicket): Promise<DispatchTicket> {
+        const multiTurn = this.framedPayloads.get(ticket.id);
+        const inspectContent = multiTurn ? multiTurn.framed.framedText : ticket.rawContent;
+
         try {
             const inspectResp = await this.client.inspect({
                 source: 'VSCode',
                 ai_service: ticket.targetService,
-                content: ticket.rawContent,
+                content: inspectContent,
                 timestamp: Date.now(),
             });
 
@@ -243,6 +339,18 @@ export class VsCodeEnforcementController {
                 case 'Allow':
                     ticket.state = 'AUTHORIZED';
                     ticket.authorizedContent = ticket.rawContent;
+                    this.bindAuthorizedMessages(
+                        ticket,
+                        multiTurn
+                            ? [
+                                  ...multiTurn.priorMessages.map((m) => ({
+                                      role: m.role,
+                                      content: m.content,
+                                  })),
+                                  { role: 'user', content: ticket.rawContent },
+                              ]
+                            : [{ role: 'user', content: ticket.rawContent }]
+                    );
                     this.currentBanner = {
                         type: 'Allow',
                         title: 'Submission Allowed',
@@ -268,15 +376,46 @@ export class VsCodeEnforcementController {
                         inspectResp.sanitized_content !== undefined &&
                         typeof inspectResp.sanitized_content === 'string'
                     ) {
-                        ticket.state = 'PENDING';
-                        ticket.authorizedContent = inspectResp.sanitized_content;
-                        this.currentBanner = {
-                            type: 'Redact',
-                            title: 'Data Redacted',
-                            message:
-                                'Sensitive information was removed from this request before dispatch.',
-                            sanitizedContent: inspectResp.sanitized_content,
-                        };
+                        if (multiTurn) {
+                            const mapping = mapMultiTurnRedaction(multiTurn.framed, inspectResp);
+                            if (!mapping.ok) {
+                                this.failClosed(ticket, mapping.reason);
+                                break;
+                            }
+                            ticket.state = 'PENDING';
+                            ticket.authorizedContent = mapping.currentTurnContent;
+                            ticket.redactionUpdate = {
+                                priorSanitizedMessages: mapping.priorSanitizedMessages,
+                                currentTurnContent: mapping.currentTurnContent,
+                            };
+                            this.bindAuthorizedMessages(ticket, [
+                                ...multiTurn.priorMessages.map((m, idx) => ({
+                                    role: m.role,
+                                    content: mapping.priorSanitizedMessages[idx],
+                                })),
+                                { role: 'user', content: mapping.currentTurnContent },
+                            ]);
+                            this.currentBanner = {
+                                type: 'Redact',
+                                title: 'Data Redacted',
+                                message:
+                                    'Sensitive information was removed from this request before dispatch.',
+                                sanitizedContent: mapping.currentTurnContent,
+                            };
+                        } else {
+                            ticket.state = 'PENDING';
+                            ticket.authorizedContent = inspectResp.sanitized_content;
+                            this.bindAuthorizedMessages(ticket, [
+                                { role: 'user', content: inspectResp.sanitized_content },
+                            ]);
+                            this.currentBanner = {
+                                type: 'Redact',
+                                title: 'Data Redacted',
+                                message:
+                                    'Sensitive information was removed from this request before dispatch.',
+                                sanitizedContent: inspectResp.sanitized_content,
+                            };
+                        }
                     } else {
                         // Fail closed if sanitized_content is unexpectedly missing or invalid
                         this.failClosed(ticket, 'Redaction engine returned empty or invalid content.');
@@ -285,6 +424,7 @@ export class VsCodeEnforcementController {
 
                 case 'Block':
                     ticket.state = 'INVALIDATED';
+                    this.framedPayloads.delete(ticket.id);
                     this.currentBanner = {
                         type: 'Block',
                         title: 'Submission Blocked',
@@ -314,14 +454,15 @@ export class VsCodeEnforcementController {
 
     /**
      * Handles user clicking Proceed on a Coach banner.
-     * Enforces stale-content and model/provider-stability protection before resuming.
+     * Enforces stale-content, conversation integrity, and model/provider-stability protection before resuming.
      */
     public async handleCoachProceed(
         ticketId: string,
         currentPromptText: string,
         currentSelectedCode?: string,
         currentModelInfo?: { modelId: string; modelVendor: string },
-        currentServiceId?: string
+        currentServiceId?: string,
+        currentConversationContext?: ConversationContext
     ): Promise<DispatchTicket> {
         if (this.isInspecting) {
             throw new Error('A security inspection is already in progress.');
@@ -341,6 +482,7 @@ export class VsCodeEnforcementController {
 
         if (currentHash !== ticket.contentHash) {
             ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
             this.currentBanner = {
                 type: 'Block',
                 title: 'Submission Cancelled (Stale Content)',
@@ -354,6 +496,19 @@ export class VsCodeEnforcementController {
             return ticket;
         }
 
+        if (
+            !this.verifyConversationStability(
+                ticket,
+                currentSnapshot,
+                currentModelInfo?.modelId,
+                currentModelInfo?.modelVendor,
+                currentServiceId,
+                currentConversationContext
+            )
+        ) {
+            return ticket;
+        }
+
         // If this was an AI Access coach, proceeding now advances to DLP inspection
         if (ticket.coachReason === 'AiAccess') {
             this.isInspecting = true;
@@ -364,10 +519,23 @@ export class VsCodeEnforcementController {
             }
         }
 
-        // If this was DLP coach, proceeding authorizes the original snapshot
+        // If this was DLP coach, proceeding authorizes the original snapshot & prior context
         if (ticket.coachReason === 'DataProtection') {
+            const multiTurn = this.framedPayloads.get(ticket.id);
             ticket.state = 'AUTHORIZED';
             ticket.authorizedContent = ticket.rawContent;
+            this.bindAuthorizedMessages(
+                ticket,
+                multiTurn
+                    ? [
+                          ...multiTurn.priorMessages.map((m) => ({
+                              role: m.role,
+                              content: m.content,
+                          })),
+                          { role: 'user', content: ticket.rawContent },
+                      ]
+                    : [{ role: 'user', content: ticket.rawContent }]
+            );
             this.currentBanner = {
                 type: 'Allow',
                 title: 'Submission Authorized',
@@ -377,6 +545,7 @@ export class VsCodeEnforcementController {
         }
 
         ticket.state = 'INVALIDATED';
+        this.framedPayloads.delete(ticket.id);
         return ticket;
     }
 
@@ -386,20 +555,23 @@ export class VsCodeEnforcementController {
     public handleCoachCancel(ticketId: string): DispatchTicket {
         const ticket = this.validatePendingTicket(ticketId);
         ticket.state = 'INVALIDATED';
+        this.framedPayloads.delete(ticket.id);
         this.currentBanner = { type: 'None' };
         return ticket;
     }
 
     /**
      * Handles user confirming redaction write-back and dispatch.
-     * Verifies that the prompt reflects the sanitized text and model hasn't changed.
+     * Verifies that the prompt reflects the sanitized text, conversation context hasn't changed,
+     * and model/provider hasn't changed.
      */
     public handleRedactProceed(
         ticketId: string,
         currentPromptText: string,
         currentSelectedCode?: string,
         currentModelInfo?: { modelId: string; modelVendor: string },
-        currentServiceId?: string
+        currentServiceId?: string,
+        currentConversationContext?: ConversationContext
     ): DispatchTicket {
         const ticket = this.validatePendingTicket(ticketId);
 
@@ -419,6 +591,7 @@ export class VsCodeEnforcementController {
             currentPromptText !== ticket.authorizedContent
         ) {
             ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
             this.currentBanner = {
                 type: 'Block',
                 title: 'Submission Cancelled (Stale Content)',
@@ -434,6 +607,7 @@ export class VsCodeEnforcementController {
             currentSelectedCode !== ticket.selectedCode
         ) {
             ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
             this.currentBanner = {
                 type: 'Block',
                 title: 'Submission Cancelled (Stale Content)',
@@ -444,6 +618,19 @@ export class VsCodeEnforcementController {
         }
 
         if (!this.verifyModelAndProviderStability(ticket, currentModelInfo, currentServiceId)) {
+            return ticket;
+        }
+
+        if (
+            !this.verifyConversationStability(
+                ticket,
+                ticket.rawContent,
+                currentModelInfo?.modelId,
+                currentModelInfo?.modelVendor,
+                currentServiceId,
+                currentConversationContext
+            )
+        ) {
             return ticket;
         }
 
@@ -459,13 +646,14 @@ export class VsCodeEnforcementController {
     public handleRedactCancel(ticketId: string): DispatchTicket {
         const ticket = this.validatePendingTicket(ticketId);
         ticket.state = 'INVALIDATED';
+        this.framedPayloads.delete(ticket.id);
         this.currentBanner = { type: 'None' };
         return ticket;
     }
 
     /**
      * Pre-dispatch validation gate verifying that an AUTHORIZED ticket remains bound
-     * to the exact content and model identity at the moment of dispatch.
+     * to the exact content, conversation context, and model identity at the moment of dispatch.
      */
     public validateTicketBeforeDispatch(
         ticketId: string,
@@ -473,7 +661,8 @@ export class VsCodeEnforcementController {
         currentSelectedCode?: string,
         currentModelId?: string,
         currentModelVendor?: string,
-        currentServiceId?: string
+        currentServiceId?: string,
+        currentConversationContext?: ConversationContext
     ): DispatchTicket {
         const ticket = this.activeTicket;
         if (!ticket || ticket.id !== ticketId) {
@@ -487,6 +676,7 @@ export class VsCodeEnforcementController {
 
         if (currentServiceId !== undefined && currentServiceId !== ticket.targetService) {
             ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
             this.currentBanner = {
                 type: 'Block',
                 title: 'Submission Cancelled (Provider Changed)',
@@ -502,6 +692,7 @@ export class VsCodeEnforcementController {
             ticket.modelId !== currentModelId
         ) {
             ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
             this.currentBanner = {
                 type: 'Block',
                 title: 'Submission Cancelled (Model Changed)',
@@ -516,6 +707,7 @@ export class VsCodeEnforcementController {
             ticket.modelVendor !== currentModelVendor
         ) {
             ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
             this.currentBanner = {
                 type: 'Block',
                 title: 'Submission Cancelled (Model Changed)',
@@ -524,10 +716,14 @@ export class VsCodeEnforcementController {
             throw new Error('Security violation: Model vendor changed after authorization.');
         }
 
+        const currentSnapshot =
+            currentPromptText + (currentSelectedCode ? '\n' + currentSelectedCode : '');
+
         // Content verification
         if (ticket.action === 'Redact') {
             if (currentPromptText !== ticket.authorizedContent) {
                 ticket.state = 'INVALIDATED';
+                this.framedPayloads.delete(ticket.id);
                 this.currentBanner = {
                     type: 'Block',
                     title: 'Submission Cancelled (Stale Content)',
@@ -535,12 +731,23 @@ export class VsCodeEnforcementController {
                 };
                 throw new Error('Security violation: Redacted content was modified before dispatch.');
             }
+            if (
+                !this.verifyConversationStability(
+                    ticket,
+                    ticket.rawContent,
+                    currentModelId,
+                    currentModelVendor,
+                    currentServiceId,
+                    currentConversationContext
+                )
+            ) {
+                throw new Error('Security violation: Conversation context changed after authorization.');
+            }
         } else {
-            const currentSnapshot =
-                currentPromptText + (currentSelectedCode ? '\n' + currentSelectedCode : '');
             const currentHash = hashContent(currentSnapshot);
             if (currentHash !== ticket.contentHash) {
                 ticket.state = 'INVALIDATED';
+                this.framedPayloads.delete(ticket.id);
                 this.currentBanner = {
                     type: 'Block',
                     title: 'Submission Cancelled (Stale Content)',
@@ -548,14 +755,39 @@ export class VsCodeEnforcementController {
                 };
                 throw new Error('Security violation: Content modified after authorization.');
             }
+            if (
+                !this.verifyConversationStability(
+                    ticket,
+                    currentSnapshot,
+                    currentModelId,
+                    currentModelVendor,
+                    currentServiceId,
+                    currentConversationContext
+                )
+            ) {
+                throw new Error('Security violation: Conversation context changed after authorization.');
+            }
         }
 
+        if (!this.verifyAuthorizedPayloadIntegrity(ticket)) {
+            ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
+            this.currentBanner = {
+                type: 'Block',
+                title: 'Submission Cancelled (Tampered Payload)',
+                message: 'Authorized payload sequence was altered before dispatch. Submission blocked.',
+            };
+            throw new Error('Security violation: Authorized payload integrity check failed.');
+        }
+
+        this.framedPayloads.delete(ticket.id);
         return ticket;
     }
 
     public handleDisconnect(reason: string = 'Agent disconnected'): void {
         if (this.activeTicket) {
             this.activeTicket.state = 'INVALIDATED';
+            this.framedPayloads.delete(this.activeTicket.id);
         }
         this.currentBanner = {
             type: 'Disconnected',
@@ -575,6 +807,7 @@ export class VsCodeEnforcementController {
 
         if (this.activeTicket && this.activeTicket.state !== 'CONSUMED') {
             this.activeTicket.state = 'INVALIDATED';
+            this.framedPayloads.delete(this.activeTicket.id);
         }
 
         if (hadActiveOperation) {
@@ -633,6 +866,7 @@ export class VsCodeEnforcementController {
     ): boolean {
         if (currentServiceId !== undefined && currentServiceId !== ticket.targetService) {
             ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
             this.currentBanner = {
                 type: 'Block',
                 title: 'Submission Cancelled (Provider Changed)',
@@ -648,6 +882,7 @@ export class VsCodeEnforcementController {
                 (ticket.modelVendor && currentModelInfo.modelVendor !== ticket.modelVendor)
             ) {
                 ticket.state = 'INVALIDATED';
+                this.framedPayloads.delete(ticket.id);
                 this.currentBanner = {
                     type: 'Block',
                     title: 'Submission Cancelled (Model Changed)',
@@ -661,12 +896,110 @@ export class VsCodeEnforcementController {
         return true;
     }
 
+    private verifyConversationStability(
+        ticket: DispatchTicket,
+        turnContentForPayloadHash: string,
+        currentModelId?: string,
+        currentModelVendor?: string,
+        currentServiceId?: string,
+        currentConversationContext?: ConversationContext
+    ): boolean {
+        if (ticket.conversationId === undefined && ticket.payloadHash === undefined) {
+            return true;
+        }
+
+        if (
+            !currentConversationContext ||
+            currentConversationContext.conversationId !== ticket.conversationId ||
+            currentConversationContext.sessionGeneration !== ticket.sessionGeneration
+        ) {
+            ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
+            this.currentBanner = {
+                type: 'Block',
+                title: 'Submission Cancelled (Conversation Changed)',
+                message:
+                    'Conversation session was reset or changed after inspection. Authorization discarded.',
+            };
+            return false;
+        }
+
+        const expectedHash = computeConversationPayloadHash({
+            conversationId: currentConversationContext.conversationId,
+            sessionGeneration: currentConversationContext.sessionGeneration,
+            serviceId: currentServiceId ?? ticket.targetService,
+            modelId: currentModelId ?? ticket.modelId ?? '',
+            modelVendor: currentModelVendor ?? ticket.modelVendor ?? '',
+            messages: [
+                ...currentConversationContext.priorMessages,
+                { role: 'user', content: turnContentForPayloadHash },
+            ],
+        });
+
+        if (expectedHash !== ticket.payloadHash) {
+            ticket.state = 'INVALIDATED';
+            this.framedPayloads.delete(ticket.id);
+            this.currentBanner = {
+                type: 'Block',
+                title: 'Submission Cancelled (Stale Conversation)',
+                message:
+                    'Conversation history changed after inspection. Authorization discarded.',
+            };
+            return false;
+        }
+
+        return true;
+    }
+
+    private bindAuthorizedMessages(
+        ticket: DispatchTicket,
+        messages: OutboundChatMessage[]
+    ): void {
+        const frozenMessages = messages.map((m) =>
+            Object.freeze({ role: m.role, content: m.content })
+        );
+        ticket.authorizedMessages = Object.freeze(frozenMessages) as unknown as OutboundChatMessage[];
+        ticket.authorizedPayloadHash = computeConversationPayloadHash({
+            conversationId: ticket.conversationId ?? '',
+            sessionGeneration: ticket.sessionGeneration ?? 0,
+            serviceId: ticket.targetService,
+            modelId: ticket.modelId ?? '',
+            modelVendor: ticket.modelVendor ?? '',
+            messages: frozenMessages,
+        });
+    }
+
+    private verifyAuthorizedPayloadIntegrity(ticket: DispatchTicket): boolean {
+        if (!ticket.authorizedMessages || ticket.authorizedMessages.length === 0) {
+            return false;
+        }
+        const lastMessage = ticket.authorizedMessages[ticket.authorizedMessages.length - 1];
+        if (lastMessage.role !== 'user' || lastMessage.content !== ticket.authorizedContent) {
+            return false;
+        }
+        if (ticket.authorizedPayloadHash !== undefined) {
+            const actualHash = computeConversationPayloadHash({
+                conversationId: ticket.conversationId ?? '',
+                sessionGeneration: ticket.sessionGeneration ?? 0,
+                serviceId: ticket.targetService,
+                modelId: ticket.modelId ?? '',
+                modelVendor: ticket.modelVendor ?? '',
+                messages: ticket.authorizedMessages,
+            });
+            if (actualHash !== ticket.authorizedPayloadHash) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private isTicketInvalidated(ticket: DispatchTicket): boolean {
         return ticket.state === 'INVALIDATED';
     }
 
     private failClosed(ticket: DispatchTicket, reason: string): void {
         ticket.state = 'INVALIDATED';
+        this.framedPayloads.delete(ticket.id);
         this.currentBanner = {
             type: 'Disconnected',
             title: 'Protection Unavailable (Fail Closed)',

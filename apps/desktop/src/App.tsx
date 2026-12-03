@@ -69,6 +69,7 @@ export const App: React.FC<AppProps> = ({ service: injectedService }) => {
         onRefresh={() => void refreshNow()}
         isPolling={isPolling}
         lastCheckedIso={snapshot.lastCheckedIso}
+        lastSuccessfulPollIso={snapshot.lastSuccessfulPollIso}
         showMockControls={mockService !== null}
       />
     </main>

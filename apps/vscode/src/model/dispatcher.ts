@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { DispatchTicket } from '../controller/types';
+import { computeConversationPayloadHash } from '../controller/conversation';
+import { DispatchTicket, OutboundChatMessage } from '../controller/types';
 import { ModelSelector } from './model-selector';
 
 export interface DispatchStreamStats {
@@ -11,6 +12,7 @@ export interface DispatchResult {
     success: boolean;
     destinationService: string;
     transmittedContent: string;
+    transmittedMessages?: OutboundChatMessage[];
     output?: string;
     error?: string;
     streamStats?: DispatchStreamStats;
@@ -101,10 +103,42 @@ export class ControlledDispatcher {
             );
         }
 
+        const contentToSend = ticket.authorizedContent;
+        const outboundMessages: OutboundChatMessage[] =
+            ticket.authorizedMessages && ticket.authorizedMessages.length > 0
+                ? ticket.authorizedMessages.map((m) => ({ role: m.role, content: m.content }))
+                : [{ role: 'user', content: contentToSend }];
+
+        for (const msg of outboundMessages) {
+            if ((msg.role !== 'user' && msg.role !== 'assistant') || typeof msg.content !== 'string') {
+                ticket.state = 'INVALIDATED';
+                throw new Error('Security violation: Malformed outbound conversation message.');
+            }
+        }
+
+        const lastOutbound = outboundMessages[outboundMessages.length - 1];
+        if (lastOutbound.role !== 'user' || lastOutbound.content !== contentToSend) {
+            ticket.state = 'INVALIDATED';
+            throw new Error('Security violation: Outbound conversation final turn does not match authorized content.');
+        }
+
+        if (ticket.authorizedPayloadHash !== undefined) {
+            const actualHash = computeConversationPayloadHash({
+                conversationId: ticket.conversationId ?? '',
+                sessionGeneration: ticket.sessionGeneration ?? 0,
+                serviceId: ticket.targetService,
+                modelId: ticket.modelId ?? '',
+                modelVendor: ticket.modelVendor ?? '',
+                messages: outboundMessages,
+            });
+            if (actualHash !== ticket.authorizedPayloadHash) {
+                ticket.state = 'INVALIDATED';
+                throw new Error('Security violation: Outbound conversation payload hash mismatch.');
+            }
+        }
+
         // Atomic transition to DISPATCHING (prevents concurrent or duplicate send)
         ticket.state = 'DISPATCHING';
-
-        const contentToSend = ticket.authorizedContent;
 
         try {
             const vscodeRef =
@@ -116,19 +150,26 @@ export class ControlledDispatcher {
                     success: false,
                     destinationService: ticket.targetService,
                     transmittedContent: contentToSend,
+                    transmittedMessages: outboundMessages,
                     error: 'Operation was cancelled before dispatch',
                 };
             }
 
-            let userMessage: any;
-            if (vscodeRef?.LanguageModelChatMessage?.User) {
-                userMessage = vscodeRef.LanguageModelChatMessage.User(contentToSend);
-            } else {
-                userMessage = { role: 1, content: contentToSend };
-            }
+            const chatMessages = outboundMessages.map((msg) => {
+                if (msg.role === 'assistant') {
+                    if (vscodeRef?.LanguageModelChatMessage?.Assistant) {
+                        return vscodeRef.LanguageModelChatMessage.Assistant(msg.content);
+                    }
+                    return { role: 2, content: msg.content };
+                }
+                if (vscodeRef?.LanguageModelChatMessage?.User) {
+                    return vscodeRef.LanguageModelChatMessage.User(msg.content);
+                }
+                return { role: 1, content: msg.content };
+            });
 
             const response = await targetModel.sendRequest(
-                [userMessage],
+                chatMessages,
                 {},
                 options?.cancellationToken
             );
@@ -160,6 +201,7 @@ export class ControlledDispatcher {
                 success: true,
                 destinationService: ticket.targetService,
                 transmittedContent: contentToSend,
+                transmittedMessages: outboundMessages,
                 output: outputText,
                 streamStats: {
                     fragmentCount,
@@ -174,6 +216,7 @@ export class ControlledDispatcher {
                 success: false,
                 destinationService: ticket.targetService,
                 transmittedContent: contentToSend,
+                transmittedMessages: outboundMessages,
                 error: err?.message || 'Language model request failed',
             };
         }

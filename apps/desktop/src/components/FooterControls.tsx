@@ -7,6 +7,7 @@ export interface FooterControlsProps {
   onRefresh: () => void;
   isPolling: boolean;
   lastCheckedIso: string;
+  lastSuccessfulPollIso: string | null;
   showMockControls?: boolean;
 }
 
@@ -18,8 +19,11 @@ export const FooterControls: React.FC<FooterControlsProps> = ({
   onRefresh,
   isPolling,
   lastCheckedIso,
+  lastSuccessfulPollIso,
   showMockControls = false,
 }) => {
+  const epochIso = new Date(0).toISOString();
+
   return (
     <footer className="ss-footer">
       {showMockControls && onSelectScenario && activeScenario && (
@@ -43,19 +47,25 @@ export const FooterControls: React.FC<FooterControlsProps> = ({
 
       <div className="ss-footer-meta">
         <span className="ss-posture-note">
-          Fail-closed DLP active when agent runs
+          Clients fail closed when agent unavailable
         </span>
         <button
           type="button"
-          className="ss-btn"
+          className="ss-btn ss-btn--primary"
+          aria-label="Refresh agent health status"
           onClick={onRefresh}
           disabled={isPolling}
         >
-          {isPolling ? 'Checking...' : 'Check Now'}
+          {isPolling ? 'Refreshing...' : 'Refresh Status'}
         </button>
       </div>
-      <div className="ss-timestamp" aria-label="Last health check timestamp">
-        Last checked: {lastCheckedIso === new Date(0).toISOString() ? 'Pending' : lastCheckedIso}
+      <div className="ss-timestamps">
+        <div className="ss-timestamp" aria-label="Last health check timestamp">
+          Last checked: {lastCheckedIso === epochIso ? 'Pending' : lastCheckedIso}
+        </div>
+        <div className="ss-timestamp" aria-label="Last successful health poll">
+          Last healthy poll: {lastSuccessfulPollIso ? lastSuccessfulPollIso : 'None yet'}
+        </div>
       </div>
     </footer>
   );
