@@ -1,4 +1,6 @@
 import {
+  ClientGroupStatus,
+  GetClientStatusResponse,
   HealthRequest,
   HealthResponse,
   IPC_CONSTANTS,
@@ -10,6 +12,7 @@ import {
   DesktopStatusSnapshot,
   OperationalEvent,
   PROTECTION_UNMONITORED_LABEL,
+  ProtectionScopeValue,
   STATUS_DISPLAY_MAP,
   deriveAgentState,
 } from '../types/status';
@@ -20,6 +23,9 @@ export interface StatusPollResult {
   health: HealthResponse | null;
   agentVersion: string;
   statusReason?: string;
+  browserProtection?: ProtectionScopeValue;
+  ideProtection?: ProtectionScopeValue;
+  clientStatus?: GetClientStatusResponse | null;
 }
 
 export interface StatusService {
@@ -31,6 +37,7 @@ export interface MockStatusServiceOptions {
   initialScenario?: AgentConnectionState;
   staleDelayMs?: number;
   now?: () => Date;
+  clientStatus?: GetClientStatusResponse | null;
 }
 
 const NEUTRAL_EVENTS_BY_STATE: Record<AgentConnectionState, Omit<OperationalEvent, 'timestampIso'>[]> = {
@@ -82,12 +89,18 @@ export class MockStatusService implements StatusService {
   private scenario: AgentConnectionState;
   private readonly staleDelayMs: number;
   private readonly now: () => Date;
+  private clientStatus: GetClientStatusResponse | null;
   private requestCounter = 0;
 
   constructor(options: MockStatusServiceOptions = {}) {
     this.scenario = options.initialScenario ?? 'Online';
     this.staleDelayMs = options.staleDelayMs ?? IPC_CONSTANTS.TRAY_HEALTH_TIMEOUT_MS + 500;
     this.now = options.now ?? (() => new Date());
+    this.clientStatus = options.clientStatus ?? null;
+  }
+
+  public setClientStatus(clientStatus: GetClientStatusResponse | null): void {
+    this.clientStatus = clientStatus;
   }
 
   public getScenario(): AgentConnectionState {
@@ -140,6 +153,13 @@ export class MockStatusService implements StatusService {
       connected: true,
       health: response.payload,
       agentVersion: '0.1.0-mock',
+      browserProtection: this.clientStatus
+        ? formatMockGroupLabel(this.clientStatus.browser)
+        : PROTECTION_UNMONITORED_LABEL,
+      ideProtection: this.clientStatus
+        ? formatMockGroupLabel(this.clientStatus.ide)
+        : PROTECTION_UNMONITORED_LABEL,
+      clientStatus: this.clientStatus,
     };
   }
 
@@ -152,6 +172,25 @@ export class MockStatusService implements StatusService {
   }
 }
 
+function formatMockGroupLabel(group: ClientGroupStatus): string {
+  switch (group.state) {
+    case 'Connected':
+      return group.stale_count > 0
+        ? `Connected (${group.connected_count}, ${group.stale_count} stale)`
+        : `Connected (${Math.max(1, group.connected_count)})`;
+    case 'Degraded':
+      return group.connected_count > 0
+        ? `Degraded (${group.degraded_count} degraded, ${group.connected_count} ok)`
+        : `Degraded (${Math.max(1, group.degraded_count)})`;
+    case 'Stale':
+      return 'Stale';
+    case 'Disconnected':
+      return 'Disconnected';
+    default:
+      return 'Unknown';
+  }
+}
+
 export function buildStatusSnapshot(params: {
   connected: boolean;
   timedOut: boolean;
@@ -160,6 +199,9 @@ export function buildStatusSnapshot(params: {
   events: OperationalEvent[];
   now: Date;
   lastSuccessfulPollIso?: string | null;
+  browserProtection?: ProtectionScopeValue;
+  ideProtection?: ProtectionScopeValue;
+  clientStatus?: GetClientStatusResponse | null;
 }): DesktopStatusSnapshot {
   const state = deriveAgentState({
     connected: params.connected,
@@ -178,8 +220,13 @@ export function buildStatusSnapshot(params: {
     protocolVersion: params.health?.protocol_version ?? IPC_CONSTANTS.PROTOCOL_VERSION,
     ipcConnected: Boolean(params.connected && !params.timedOut && isHealthy),
     inspectionEngineAvailable: Boolean(params.health?.inspection_engine_available && state === 'Online'),
-    browserProtection: PROTECTION_UNMONITORED_LABEL,
-    ideProtection: PROTECTION_UNMONITORED_LABEL,
+    browserProtection: isHealthy
+      ? (params.browserProtection ?? PROTECTION_UNMONITORED_LABEL)
+      : PROTECTION_UNMONITORED_LABEL,
+    ideProtection: isHealthy
+      ? (params.ideProtection ?? PROTECTION_UNMONITORED_LABEL)
+      : PROTECTION_UNMONITORED_LABEL,
+    clientStatus: isHealthy ? (params.clientStatus ?? null) : null,
     lastCheckedIso: nowIso,
     lastSuccessfulPollIso: isHealthy ? nowIso : (params.lastSuccessfulPollIso ?? null),
     events: params.events,

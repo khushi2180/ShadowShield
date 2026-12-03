@@ -6,6 +6,11 @@ import {
     InspectRequest,
     InspectResponse,
     AiAccessMode,
+    ClientType,
+    ClientReadiness,
+    RegisterClientResponse,
+    ClientHeartbeatResponse,
+    UnregisterClientResponse,
 } from './protocol';
 
 /**
@@ -21,4 +26,17 @@ export interface IIpcClient {
     evaluateAiAccess(serviceId: string, mode: AiAccessMode): Promise<EvaluateAiAccessResponse>;
     inspect(request: InspectRequest): Promise<InspectResponse>;
     disconnect(): void;
+    getCapabilities?(): string[];
+    onConnected?(listener: () => void): () => void;
+    onDisconnected?(listener: () => void): () => void;
+    registerClient?(
+        clientType: ClientType,
+        clientVersion: string,
+        readiness: ClientReadiness
+    ): Promise<RegisterClientResponse>;
+    clientHeartbeat?(
+        sessionId: string,
+        readiness: ClientReadiness
+    ): Promise<ClientHeartbeatResponse>;
+    unregisterClient?(sessionId: string): Promise<UnregisterClientResponse>;
 }

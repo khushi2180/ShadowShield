@@ -31,6 +31,7 @@ function createInitialSnapshot(): DesktopStatusSnapshot {
     inspectionEngineAvailable: false,
     browserProtection: PROTECTION_UNMONITORED_LABEL,
     ideProtection: PROTECTION_UNMONITORED_LABEL,
+    clientStatus: null,
     lastCheckedIso: new Date(0).toISOString(),
     lastSuccessfulPollIso: null,
     events: [],
@@ -112,6 +113,9 @@ export function useAgentStatus({
             events,
             now,
             lastSuccessfulPollIso: lastSuccessIsoRef.current,
+            browserProtection: result.res.browserProtection,
+            ideProtection: result.res.ideProtection,
+            clientStatus: result.res.clientStatus,
           }),
         );
       }

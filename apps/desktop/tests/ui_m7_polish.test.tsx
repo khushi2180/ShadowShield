@@ -61,8 +61,14 @@ describe('M7 Desktop UI status tiles, timestamps, and refresh controls', () => {
     expect(screen.getByText('Authenticated')).toBeInTheDocument();
     expect(screen.getByText('Agent v0.1.0-m7')).toBeInTheDocument();
     expect(screen.getByText('IPC v1')).toBeInTheDocument();
+    const checkedEl = screen.getByLabelText('Last health check timestamp');
+    expect(checkedEl.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
     const healthyPollEl = screen.getByLabelText('Last successful health poll');
     expect(healthyPollEl.textContent).not.toContain('None yet');
+    expect(healthyPollEl.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+    expect(
+      screen.getByText(/VS Code fails closed when agent unavailable.*Chrome enforces independently/i)
+    ).toBeInTheDocument();
     const savedHealthyPollText = healthyPollEl.textContent;
 
     // Poll 2 via Refresh Status button -> Offline + Disconnected IPC while retaining last healthy timestamp

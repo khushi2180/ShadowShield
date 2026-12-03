@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -113,10 +113,17 @@ impl SingleInstanceLock {
             .open(&lock_path)?;
 
         match sys::file_lock(&file, sys::LOCK_EX | sys::LOCK_NB) {
-            Ok(()) => Ok(Self {
-                file,
-                path: lock_path,
-            }),
+            Ok(()) => {
+                // Record the lock-holder PID while holding the exclusive flock for strict external-process verification.
+                let mut f = file;
+                let _ = f.set_len(0);
+                let _ = write!(f, "{}", std::process::id());
+                let _ = f.sync_data();
+                Ok(Self {
+                    file: f,
+                    path: lock_path,
+                })
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(35) => {
                 Err(io::Error::new(
                     io::ErrorKind::AddrInUse,

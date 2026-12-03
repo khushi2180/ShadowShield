@@ -12,8 +12,14 @@ import {
     AiAccessMode,
     AuthenticateRequest,
     AuthenticateResponse,
+    ClientHeartbeatRequest,
+    ClientHeartbeatResponse,
+    ClientReadiness,
+    ClientType,
     EvaluateAiAccessRequest,
     EvaluateAiAccessResponse,
+    GetClientStatusRequest,
+    GetClientStatusResponse,
     HealthRequest,
     HealthResponse,
     HelloRequest,
@@ -23,6 +29,10 @@ import {
     IpcRequest,
     IpcResponse,
     PROTOCOL_VERSION,
+    RegisterClientRequest,
+    RegisterClientResponse,
+    UnregisterClientRequest,
+    UnregisterClientResponse,
 } from './protocol';
 
 export interface RealIpcClientOptions {
@@ -41,6 +51,9 @@ export interface RealIpcClientOptions {
  * are not supported or specified by the approved contract.
  */
 export function getDefaultRuntimeDir(): string {
+    if (process.env.SHADOWSHIELD_RUNTIME_DIR) {
+        return process.env.SHADOWSHIELD_RUNTIME_DIR;
+    }
     const home = process.env.HOME || os.homedir();
     return path.join(
         home,
@@ -78,6 +91,9 @@ export class RealIpcClient implements IIpcClient {
     private authenticated = false;
     private connected = false;
     private connectingPromise: Promise<void> | null = null;
+    private serverCapabilities: string[] = [];
+    private connectedListeners: Set<() => void> = new Set();
+    private disconnectedListeners: Set<() => void> = new Set();
 
     private readonly socketPath: string;
     private readonly tokenPath: string;
@@ -97,6 +113,36 @@ export class RealIpcClient implements IIpcClient {
 
     public isConnected(): boolean {
         return this.connected && this.authenticated && this.socket !== null && !this.socket.destroyed;
+    }
+
+    public getCapabilities(): string[] {
+        return [...this.serverCapabilities];
+    }
+
+    public onConnected(listener: () => void): () => void {
+        this.connectedListeners.add(listener);
+        return () => {
+            this.connectedListeners.delete(listener);
+        };
+    }
+
+    public onDisconnected(listener: () => void): () => void {
+        this.disconnectedListeners.add(listener);
+        return () => {
+            this.disconnectedListeners.delete(listener);
+        };
+    }
+
+    private emitConnected(): void {
+        for (const listener of this.connectedListeners) {
+            listener();
+        }
+    }
+
+    private emitDisconnected(): void {
+        for (const listener of this.disconnectedListeners) {
+            listener();
+        }
     }
 
     public getSocketPath(): string {
@@ -174,6 +220,9 @@ export class RealIpcClient implements IIpcClient {
                     `unsupported_protocol: Incompatible protocol version ${helloResp.protocol_version}`
                 );
             }
+            this.serverCapabilities = Array.isArray(helloResp.capabilities)
+                ? [...helloResp.capabilities]
+                : [];
         })();
 
         try {
@@ -182,6 +231,7 @@ export class RealIpcClient implements IIpcClient {
                 this.handshakeTimeoutMs,
                 'handshake_timeout: Agent handshake did not complete in time'
             );
+            this.emitConnected();
         } catch (err) {
             this.disconnect();
             throw err;
@@ -257,10 +307,15 @@ export class RealIpcClient implements IIpcClient {
     }
 
     private handleSocketClose(): void {
+        const wasReady = this.connected && this.authenticated;
         this.failClosedAllPending(new Error('connection_closed: Agent connection closed by peer'));
         this.connected = false;
         this.authenticated = false;
+        this.serverCapabilities = [];
         this.socket = null;
+        if (wasReady) {
+            this.emitDisconnected();
+        }
     }
 
     private failClosedAllPending(err: Error): void {
@@ -272,8 +327,10 @@ export class RealIpcClient implements IIpcClient {
     }
 
     public disconnect(): void {
+        const wasReady = this.connected && this.authenticated;
         this.connected = false;
         this.authenticated = false;
+        this.serverCapabilities = [];
         if (this.socket) {
             this.socket.removeAllListeners();
             this.socket.destroy();
@@ -281,6 +338,9 @@ export class RealIpcClient implements IIpcClient {
         }
         this.failClosedAllPending(new Error('connection_closed: Client disconnected'));
         this.decoder.clear();
+        if (wasReady) {
+            this.emitDisconnected();
+        }
     }
 
     /**
@@ -387,6 +447,42 @@ export class RealIpcClient implements IIpcClient {
 
     public async inspect(request: InspectRequest): Promise<InspectResponse> {
         return this.sendRequest<InspectResponse>('Inspect', request);
+    }
+
+    public async registerClient(
+        clientType: ClientType,
+        clientVersion: string,
+        readiness: ClientReadiness
+    ): Promise<RegisterClientResponse> {
+        const payload: RegisterClientRequest = {
+            client_type: clientType,
+            client_version: clientVersion,
+            readiness,
+        };
+        return this.sendRequest<RegisterClientResponse>('RegisterClient', payload);
+    }
+
+    public async clientHeartbeat(
+        sessionId: string,
+        readiness: ClientReadiness
+    ): Promise<ClientHeartbeatResponse> {
+        const payload: ClientHeartbeatRequest = {
+            session_id: sessionId,
+            readiness,
+        };
+        return this.sendRequest<ClientHeartbeatResponse>('ClientHeartbeat', payload);
+    }
+
+    public async unregisterClient(sessionId: string): Promise<UnregisterClientResponse> {
+        const payload: UnregisterClientRequest = {
+            session_id: sessionId,
+        };
+        return this.sendRequest<UnregisterClientResponse>('UnregisterClient', payload);
+    }
+
+    public async getClientStatus(): Promise<GetClientStatusResponse> {
+        const payload: GetClientStatusRequest = {};
+        return this.sendRequest<GetClientStatusResponse>('GetClientStatus', payload);
     }
 
     private withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {

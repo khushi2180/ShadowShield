@@ -13,10 +13,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "ShadowShield Status",
-        "width": 360,
-        "height": 480,
-        "resizable": false,
+        "title": "ShadowShield",
+        "width": 880,
+        "height": 680,
+        "minWidth": 360,
+        "minHeight": 460,
+        "resizable": true,
+        "maximizable": true,
+        "minimizable": true,
         "fullscreen": false,
         "visible": true
       }
@@ -29,6 +33,15 @@
     "active": true,
     "targets": "all",
     "icon": ["icons/icon.png", "icons/icon.ico"],
+    "externalBin": [
+      "binaries/shadowshield-agent",
+      "binaries/shadowshield-native-host"
+    ],
+    "resources": {
+      "resources/shadowshield.vsix": "shadowshield.vsix",
+      "resources/com.shadowshield.agent.json": "native-messaging/com.shadowshield.agent.json",
+      "resources/chrome-extension": "chrome-extension"
+    },
     "macOS": {
       "minimumSystemVersion": "12.0"
     }

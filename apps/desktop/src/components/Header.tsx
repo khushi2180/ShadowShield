@@ -28,7 +28,7 @@ export const Header: React.FC<HeaderProps> = ({
         <div>
           <h1 className="ss-title">ShadowShield</h1>
           <p className="ss-subtitle">
-            {isMockMode ? 'Desktop Monitor (Preview)' : 'Desktop Security Monitor'}
+            {isMockMode ? 'Control Center (Preview)' : 'Unified Control Center'}
           </p>
         </div>
       </div>

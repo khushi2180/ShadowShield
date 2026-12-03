@@ -3,6 +3,7 @@ use std::fmt;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const UNMONITORED_LABEL: &str = "Unknown (unmonitored)";
+pub const CAPABILITY_CLIENT_PRESENCE: &str = "client_presence";
 
 /// Wrapper for authentication tokens ensuring they never leak in Debug or Display output.
 #[derive(Clone, PartialEq, Eq)]
@@ -84,6 +85,8 @@ pub struct HelloResponse {
     pub agent_version: String,
     pub protocol_version: u32,
     pub compatible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,6 +98,37 @@ pub struct HealthResponse {
     pub agent_running: bool,
     pub inspection_engine_available: bool,
     pub protocol_version: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ClientAggregateState {
+    Connected,
+    Degraded,
+    Stale,
+    Disconnected,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GetClientStatusRequest {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientGroupStatus {
+    pub state: ClientAggregateState,
+    pub connected_count: usize,
+    pub degraded_count: usize,
+    pub stale_count: usize,
+    pub disconnected_count: usize,
+    pub latest_heartbeat_age_ms: Option<u64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GetClientStatusResponse {
+    pub browser: ClientGroupStatus,
+    pub ide: ClientGroupStatus,
+    pub heartbeat_interval_secs: u64,
+    pub stale_threshold_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,4 +149,6 @@ pub struct SanitizedHealthStatus {
     pub browser_protection: String,
     pub ide_protection: String,
     pub status_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_status: Option<GetClientStatusResponse>,
 }

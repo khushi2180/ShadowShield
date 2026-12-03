@@ -56,6 +56,7 @@
   },
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node",
+    "package:vsix": "node scripts/package-vsix.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

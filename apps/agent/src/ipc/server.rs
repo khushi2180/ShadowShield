@@ -1,15 +1,17 @@
 use log::{error, info, warn};
 use shadowshield_core::{Inspector, InspectorError};
 use shadowshield_protocol::ipc::{
-    EvaluateAiAccessRequest, EvaluateAiAccessResponse, HealthResponse, HelloRequest, HelloResponse,
-    InspectRequest, InspectResponse, IpcErrorPayload, IpcErrorResponse, IpcRequest, IpcResponse,
+    ClientHeartbeatRequest, EvaluateAiAccessRequest, EvaluateAiAccessResponse,
+    GetClientStatusRequest, HealthResponse, HelloRequest, HelloResponse, InspectRequest,
+    InspectResponse, IpcErrorPayload, IpcErrorResponse, IpcRequest, IpcResponse,
+    RegisterClientRequest, UnregisterClientRequest, CAPABILITY_CLIENT_PRESENCE,
 };
 use shadowshield_protocol::{AiServiceId, InspectionRequest, InspectionSource, SensitiveText};
 use std::fs;
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +20,7 @@ use super::auth::{self, constant_time_eq, verify_peer_credentials};
 use super::framing::{
     read_message_with_deadlines, write_message, FramingError, DEFAULT_FRAME_TIMEOUT,
 };
+use super::presence::{ClientRegistry, PresenceConfig};
 use super::transport::{
     default_runtime_dir, recover_stale_socket_and_bind, setup_runtime_dir, SingleInstanceLock,
 };
@@ -106,9 +109,11 @@ pub struct IpcServer {
     listener: Option<UnixListener>,
     _lock: SingleInstanceLock,
     active_clients: Arc<AtomicUsize>,
+    next_connection_id: AtomicU64,
     shutdown_signal: Arc<AtomicBool>,
     worker_tracker: Arc<(Mutex<usize>, Condvar)>,
     inspector: Arc<Inspector>,
+    registry: Arc<ClientRegistry>,
 }
 
 impl IpcServer {
@@ -117,15 +122,25 @@ impl IpcServer {
     }
 
     pub fn with_inspector(config: IpcServerConfig, inspector: Arc<Inspector>) -> io::Result<Self> {
+        Self::with_inspector_and_presence_config(config, inspector, PresenceConfig::default())
+    }
+
+    /// Creates a new IPC server with an explicit `Inspector` and custom `PresenceConfig`.
+    pub fn with_inspector_and_presence_config(
+        config: IpcServerConfig,
+        inspector: Arc<Inspector>,
+        presence_config: PresenceConfig,
+    ) -> io::Result<Self> {
         setup_runtime_dir(&config.runtime_dir)?;
 
         let lock = SingleInstanceLock::acquire(&config.runtime_dir)?;
-        let socket_path = config.runtime_dir.join("agent.sock");
-        let listener = recover_stale_socket_and_bind(&socket_path)?;
 
         let token = auth::generate_token()?;
         let token_path = config.runtime_dir.join("auth.token");
         auth::write_token_file(&token_path, &token)?;
+
+        let socket_path = config.runtime_dir.join("agent.sock");
+        let listener = recover_stale_socket_and_bind(&socket_path)?;
 
         Ok(Self {
             config,
@@ -133,10 +148,17 @@ impl IpcServer {
             listener: Some(listener),
             _lock: lock,
             active_clients: Arc::new(AtomicUsize::new(0)),
+            next_connection_id: AtomicU64::new(1),
             shutdown_signal: Arc::new(AtomicBool::new(false)),
             worker_tracker: Arc::new((Mutex::new(0), Condvar::new())),
             inspector,
+            registry: Arc::new(ClientRegistry::new(presence_config)),
         })
+    }
+
+    /// Returns a shared handle to the server's in-memory client presence registry.
+    pub fn presence_registry(&self) -> Arc<ClientRegistry> {
+        self.registry.clone()
     }
 
     pub fn token(&self) -> &str {
@@ -209,6 +231,8 @@ impl IpcServer {
                     let token = self.token.clone();
                     let config = self.config.clone();
                     let inspector = self.inspector.clone();
+                    let registry = self.registry.clone();
+                    let connection_id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
                     let shutdown_signal = self.shutdown_signal.clone();
 
                     active_counter.fetch_add(1, Ordering::SeqCst);
@@ -222,7 +246,15 @@ impl IpcServer {
                             active_counter,
                             worker_tracker,
                         };
-                        handle_client(stream, &token, &config, inspector, shutdown_signal);
+                        handle_client(
+                            stream,
+                            &token,
+                            &config,
+                            inspector,
+                            registry,
+                            connection_id,
+                            shutdown_signal,
+                        );
                     });
                 }
                 Err(e) => {
@@ -288,6 +320,8 @@ fn handle_client(
     expected_token: &str,
     config: &IpcServerConfig,
     inspector: Arc<Inspector>,
+    registry: Arc<ClientRegistry>,
+    connection_id: u64,
     shutdown_signal: Arc<AtomicBool>,
 ) {
     let handshake_deadline = Instant::now() + config.handshake_timeout;
@@ -485,6 +519,7 @@ fn handle_client(
             agent_version: AGENT_VERSION.to_string(),
             protocol_version: PROTOCOL_VERSION,
             compatible: hello.protocol_version == PROTOCOL_VERSION,
+            capabilities: Some(vec![CAPABILITY_CLIENT_PRESENCE.to_string()]),
         })
         .unwrap(),
     };
@@ -573,6 +608,7 @@ fn handle_client(
                         agent_version: AGENT_VERSION.to_string(),
                         protocol_version: PROTOCOL_VERSION,
                         compatible: hello.protocol_version == PROTOCOL_VERSION,
+                        capabilities: Some(vec![CAPABILITY_CLIENT_PRESENCE.to_string()]),
                     })
                     .unwrap(),
                 };
@@ -709,6 +745,11 @@ fn handle_client(
                     }
                 }
             }
+            "RegisterClient" | "ClientHeartbeat" | "UnregisterClient" | "GetClientStatus" => {
+                if !handle_presence_message(&mut stream, &registry, connection_id, req) {
+                    break;
+                }
+            }
             unknown => {
                 let _ = write_error(
                     &mut stream,
@@ -742,4 +783,79 @@ fn write_error(
     };
     let _ = write_message(stream, &err);
     Ok(())
+}
+
+/// Dispatches Phase-3 client presence IPC messages; returns `false` only if socket write fails.
+fn handle_presence_message(
+    stream: &mut UnixStream,
+    registry: &ClientRegistry,
+    connection_id: u64,
+    req: IpcRequest,
+) -> bool {
+    let request_id = req.request_id;
+    let result: Result<(&'static str, serde_json::Value), (&'static str, &'static str)> = match req
+        .msg_type
+        .as_str()
+    {
+        "RegisterClient" => match serde_json::from_value::<RegisterClientRequest>(req.payload) {
+            Ok(payload) => match registry.register_client(connection_id, payload) {
+                Ok(resp) => Ok((
+                    "RegisterClientResponse",
+                    serde_json::to_value(resp).unwrap(),
+                )),
+                Err(e) => Err((e.error_code(), e.message())),
+            },
+            Err(_) => Err(("malformed_message", "Invalid RegisterClient payload")),
+        },
+        "ClientHeartbeat" => match serde_json::from_value::<ClientHeartbeatRequest>(req.payload) {
+            Ok(payload) => match registry.heartbeat(connection_id, payload) {
+                Ok(resp) => Ok((
+                    "ClientHeartbeatResponse",
+                    serde_json::to_value(resp).unwrap(),
+                )),
+                Err(e) => Err((e.error_code(), e.message())),
+            },
+            Err(_) => Err(("malformed_message", "Invalid ClientHeartbeat payload")),
+        },
+        "UnregisterClient" => {
+            match serde_json::from_value::<UnregisterClientRequest>(req.payload) {
+                Ok(payload) => match registry.unregister_client(connection_id, payload) {
+                    Ok(resp) => Ok((
+                        "UnregisterClientResponse",
+                        serde_json::to_value(resp).unwrap(),
+                    )),
+                    Err(e) => Err((e.error_code(), e.message())),
+                },
+                Err(_) => Err(("malformed_message", "Invalid UnregisterClient payload")),
+            }
+        }
+        "GetClientStatus" => match serde_json::from_value::<GetClientStatusRequest>(req.payload) {
+            Ok(_) => Ok((
+                "GetClientStatusResponse",
+                serde_json::to_value(registry.status()).unwrap(),
+            )),
+            Err(_) => Err(("malformed_message", "Invalid GetClientStatus payload")),
+        },
+        _ => Err(("invalid_request", "Unsupported presence message")),
+    };
+
+    match result {
+        Ok((resp_type, payload)) => {
+            let resp = IpcResponse {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                msg_type: resp_type.to_string(),
+                payload,
+            };
+            if let Err(e) = write_message(stream, &resp) {
+                warn!("Failed to write {}: {:?}", resp_type, e);
+                return false;
+            }
+            true
+        }
+        Err((code, msg)) => {
+            let _ = write_error(stream, Some(request_id), code, msg);
+            true
+        }
+    }
 }

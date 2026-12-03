@@ -91,7 +91,9 @@ pub fn write_frame<W: Write + ?Sized>(writer: &mut W, data: &[u8]) -> Result<(),
 }
 
 /// Reads a length-prefixed UTF-8 JSON frame and deserializes it into `T`.
-pub fn read_message<R: Read + ?Sized, T: DeserializeOwned>(reader: &mut R) -> Result<T, FramingError> {
+pub fn read_message<R: Read + ?Sized, T: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<T, FramingError> {
     let bytes = read_frame(reader)?;
     let text = String::from_utf8(bytes)?;
     let msg = serde_json::from_str(&text)?;
@@ -99,7 +101,10 @@ pub fn read_message<R: Read + ?Sized, T: DeserializeOwned>(reader: &mut R) -> Re
 }
 
 /// Serializes `msg` to JSON and writes it as a 4-byte LE length-prefixed frame.
-pub fn write_message<W: Write + ?Sized, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), FramingError> {
+pub fn write_message<W: Write + ?Sized, T: Serialize>(
+    writer: &mut W,
+    msg: &T,
+) -> Result<(), FramingError> {
     let json = serde_json::to_string(msg)?;
     write_frame(writer, json.as_bytes())
 }

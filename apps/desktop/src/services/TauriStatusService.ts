@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { HealthResponse, IPC_CONSTANTS } from '../types/ipc';
+import { GetClientStatusResponse, HealthResponse, IPC_CONSTANTS } from '../types/ipc';
 import {
   AgentConnectionState,
   OperationalEvent,
@@ -11,9 +11,10 @@ export interface SanitizedHealthStatus {
   state: AgentConnectionState;
   health: HealthResponse | null;
   agent_version: string | null;
-  browser_protection: typeof PROTECTION_UNMONITORED_LABEL;
-  ide_protection: typeof PROTECTION_UNMONITORED_LABEL;
+  browser_protection: string;
+  ide_protection: string;
   status_reason: string;
+  client_status?: GetClientStatusResponse | null;
 }
 
 export function isTauriRuntime(): boolean {
@@ -21,8 +22,8 @@ export function isTauriRuntime(): boolean {
 }
 
 /**
- * T2 Tauri StatusService: invokes the Rust backend `get_health_status` command
- * and maps only sanitized operational fields to the UI.
+ * T2/M8 Tauri StatusService: invokes the Rust backend `get_health_status` command
+ * and maps only sanitized operational fields (and optional M8 client presence) to the UI.
  */
 export class TauriStatusService implements StatusService {
   private readonly now: () => Date;
@@ -47,6 +48,9 @@ export class TauriStatusService implements StatusService {
         health: null,
         agentVersion: res.agent_version ?? 'unknown',
         statusReason: safeReason,
+        browserProtection: PROTECTION_UNMONITORED_LABEL,
+        ideProtection: PROTECTION_UNMONITORED_LABEL,
+        clientStatus: null,
       };
     }
 
@@ -57,6 +61,9 @@ export class TauriStatusService implements StatusService {
         health: null,
         agentVersion: res.agent_version ?? 'unknown',
         statusReason: safeReason,
+        browserProtection: PROTECTION_UNMONITORED_LABEL,
+        ideProtection: PROTECTION_UNMONITORED_LABEL,
+        clientStatus: null,
       };
     }
 
@@ -70,6 +77,9 @@ export class TauriStatusService implements StatusService {
       },
       agentVersion: res.agent_version ?? 'unknown',
       statusReason: safeReason,
+      browserProtection: res.browser_protection || PROTECTION_UNMONITORED_LABEL,
+      ideProtection: res.ide_protection || PROTECTION_UNMONITORED_LABEL,
+      clientStatus: res.client_status ?? null,
     };
   }
 
