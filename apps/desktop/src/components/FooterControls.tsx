@@ -13,6 +13,21 @@ export interface FooterControlsProps {
 
 const SCENARIOS: AgentConnectionState[] = ['Online', 'Offline', 'Stale', 'Degraded'];
 
+function formatLocalTimestamp(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) {
+    return iso;
+  }
+  return parsed.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 export const FooterControls: React.FC<FooterControlsProps> = ({
   activeScenario,
   onSelectScenario,
@@ -47,7 +62,7 @@ export const FooterControls: React.FC<FooterControlsProps> = ({
 
       <div className="ss-footer-meta">
         <span className="ss-posture-note">
-          Clients fail closed when agent unavailable
+          VS Code fails closed when agent unavailable • Chrome enforces independently via Native Messaging
         </span>
         <button
           type="button"
@@ -60,11 +75,20 @@ export const FooterControls: React.FC<FooterControlsProps> = ({
         </button>
       </div>
       <div className="ss-timestamps">
-        <div className="ss-timestamp" aria-label="Last health check timestamp">
-          Last checked: {lastCheckedIso === epochIso ? 'Pending' : lastCheckedIso}
+        <div
+          className="ss-timestamp"
+          aria-label="Last health check timestamp"
+          title={lastCheckedIso === epochIso ? undefined : lastCheckedIso}
+        >
+          Last checked: {lastCheckedIso === epochIso ? 'Pending' : formatLocalTimestamp(lastCheckedIso)}
         </div>
-        <div className="ss-timestamp" aria-label="Last successful health poll">
-          Last healthy poll: {lastSuccessfulPollIso ? lastSuccessfulPollIso : 'None yet'}
+        <div
+          className="ss-timestamp"
+          aria-label="Last successful health poll"
+          title={lastSuccessfulPollIso ?? undefined}
+        >
+          Last healthy poll:{' '}
+          {lastSuccessfulPollIso ? formatLocalTimestamp(lastSuccessfulPollIso) : 'None yet'}
         </div>
       </div>
     </footer>

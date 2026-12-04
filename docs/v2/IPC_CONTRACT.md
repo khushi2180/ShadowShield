@@ -273,9 +273,11 @@ Negotiates protocol compatibility.
   {
     "agent_version": "0.1.0-dev",
     "protocol_version": 1,
-    "compatible": true
+    "compatible": true,
+    "capabilities": ["client_presence"]
   }
   ```
+  *(Note: `capabilities` is optional and omitted by legacy V1/M1–M7 hosts; UDS M8+ daemons advertise `"client_presence"`.)*
 
 #### 2. Health (`HealthRequest` -> `HealthResponse`)
 Liveness check.
@@ -378,6 +380,89 @@ Runs DLP detection, risk scoring, and redaction.
   ```
   *(Verified Detection Fields: `category: DetectionCategory`, `kind: DetectionKind`, `detector_id: DetectorId`, `confidence: Confidence`, `validation: ValidationLevel`, `location: Option<DetectionLocation>`, `severity: Severity`).*
 
+#### 5. RegisterClient (`RegisterClientRequest` -> `RegisterClientResponse`) — M8+
+Registers an authenticated client presence session after `Authenticate -> Hello`.
+- **Request Payload (`RegisterClientRequest`):**
+  ```json
+  {
+    "client_type": "ide",
+    "client_version": "0.1.0",
+    "readiness": "ready"
+  }
+  ```
+  *(Allowed `client_type`: `"browser"`, `"ide"`. Allowed `readiness`: `"initializing"`, `"ready"`, `"degraded"`. `client_version`: printable ASCII, 1..64 bytes.)*
+- **Response Payload (`RegisterClientResponse`):**
+  ```json
+  {
+    "session_id": "<server-generated-64-hex-csprng-id>",
+    "heartbeat_interval_secs": 15,
+    "stale_threshold_secs": 45
+  }
+  ```
+
+#### 6. ClientHeartbeat (`ClientHeartbeatRequest` -> `ClientHeartbeatResponse`) — M8+
+Refreshes the monotonic liveness timestamp and readiness for a registered session owned by the same UDS connection.
+- **Request Payload (`ClientHeartbeatRequest`):**
+  ```json
+  {
+    "session_id": "<server-issued-session-id>",
+    "readiness": "ready"
+  }
+  ```
+- **Response Payload (`ClientHeartbeatResponse`):**
+  ```json
+  {
+    "session_id": "<server-issued-session-id>",
+    "acknowledged": true,
+    "stale_threshold_secs": 45
+  }
+  ```
+
+#### 7. UnregisterClient (`UnregisterClientRequest` -> `UnregisterClientResponse`) — M8+
+Cleanly ends an owned client session during client deactivation or port shutdown (distinct from abrupt termination).
+- **Request Payload (`UnregisterClientRequest`):**
+  ```json
+  {
+    "session_id": "<server-issued-session-id>"
+  }
+  ```
+- **Response Payload (`UnregisterClientResponse`):**
+  ```json
+  {
+    "session_id": "<server-issued-session-id>",
+    "unregistered": true
+  }
+  ```
+
+#### 8. GetClientStatus (`GetClientStatusRequest` -> `GetClientStatusResponse`) — M8+
+Queries sanitized aggregate presence for monitored Browser and IDE clients without modifying `HealthResponse`.
+- **Request Payload (`GetClientStatusRequest`):** `{}`
+- **Response Payload (`GetClientStatusResponse`):**
+  ```json
+  {
+    "browser": {
+      "state": "Connected",
+      "connected_count": 1,
+      "degraded_count": 0,
+      "stale_count": 0,
+      "disconnected_count": 0,
+      "latest_heartbeat_age_ms": 420,
+      "reason": "1 active instance"
+    },
+    "ide": {
+      "state": "Unknown",
+      "connected_count": 0,
+      "degraded_count": 0,
+      "stale_count": 0,
+      "disconnected_count": 0,
+      "latest_heartbeat_age_ms": null,
+      "reason": "No client has registered yet"
+    },
+    "heartbeat_interval_secs": 15,
+    "stale_threshold_secs": 45
+  }
+  ```
+
 ---
 
 ## 6. Canonical Error Code Catalog
@@ -410,7 +495,7 @@ Because VS Code extensions run in an isolated extension host without capabilitie
    - In `vscode.lm`, selecting `{ vendor: 'copilot' }` yields chat models with vendor `'copilot'`.
    - The extension maps vendor `'copilot'` strictly to `AiServiceId::new("github_copilot")`.
    - *Grammar Invariant:* The name is `github_copilot` (snake_case), adhering to `AiServiceId` validation.
-   - *Governance Invariant:* `github_copilot` is **not** automatically classified as `Approved`. It evaluates against the agent's in-memory registry (defaulting to `UnknownService` -> `Coach` in Policy mode).
+   - *Governance Invariant:* Access still evaluates explicitly against the agent's in-memory `AiServiceRegistry` on every submission (never bypassing governance). In the default V2 baseline registry (`AiServiceRegistry::new_with_defaults()`), `chatgpt`, `gemini`, and `github_copilot` are classified `Approved` -> `Allow` in `Policy` mode (with full DLP inspection always enforced), while `claude` and unregistered services classify as `Unknown` -> `Coach` in `Policy` mode (or `Block` in `StrictAllowlist`).
 
 ### 7.2 Controlled Prompt Composer & Snapshot Binding
 1. **Invocation:** Developer enters prompt in ShadowShield Prompt Composer and optionally selects active editor code.
@@ -466,10 +551,10 @@ Polling interval: 5 seconds via `HealthRequest`.
 4. **Degraded:**
    - `agent_running: true`, but `inspection_engine_available: false`.
    - Tray displays: **Inspection Engine Degraded**.
-5. **Protection Scope Indicators:**
-   - **Browser Protection:** Must be displayed as `Unknown (unmonitored)`.
-   - **IDE Protection:** Must be displayed as `Unknown (unmonitored)`.
-   - *Rule:* The Tray UI **must not** display green checkmarks or "Active" labels for IDE or Browser protection until an approved bi-directional telemetry aggregation protocol is introduced.
+5. **Protection Scope Indicators (M8 Live Client Presence):**
+   - **Legacy / Unsupported Agents:** If the daemon does not advertise `client_presence` or returns `invalid_request` for `GetClientStatus`, the tray displays `Unknown` (never fabricating active presence).
+   - **Browser Extension & IDE Extension:** Derived strictly from server-computed `GetClientStatusResponse` (`Connected`, `Degraded`, `Stale`, `Disconnected`, `Unknown`) paired with non-sensitive instance counts and heartbeat freshness.
+   - **Security & Trust Boundary Note:** Local UDS authentication (`auth.token` + same-UID `SO_PEERCRED`/`LOCAL_PEERCRED`) proves that the registering process belongs to the same local user, not cryptographic OS-level application binary attestation. Browser presence reflects native host bridge liveness and does not guarantee interception on unmonitored browser tabs; IDE presence reflects the ShadowShield controlled prompt extension and does not cover third-party IDE chat panels.
 6. **No Disable Protection Switch:** The initial Desktop Tray UI must not implement a 'Disable Protection' toggle or switch; DLP inspection remains continuously active and fail-closed whenever the agent is running.
 
 ---

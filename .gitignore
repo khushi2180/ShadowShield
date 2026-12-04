@@ -16,3 +16,11 @@ dist/
 /models/manifests/*.onnx
 /ml/datasets/manifests/*.csv
 /ml/datasets/manifests/*.jsonl
+
+# M9 Staged Sidecar Binaries & Packaged Extension Artifacts
+apps/desktop/src-tauri/binaries/
+apps/desktop/src-tauri/resources/shadowshield.vsix
+apps/desktop/src-tauri/resources/chrome-extension/
+apps/desktop/src-tauri/resources/com.shadowshield.agent.json
+apps/vscode/*.vsix
+apps/vscode/dist/*.vsix

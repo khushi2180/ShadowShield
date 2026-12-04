@@ -3,7 +3,9 @@ mod unix_live_recovery {
     use shadowshield_desktop_lib::ipc::client::{
         IpcHealthClient, IpcPaths, UnixIpcTransport, TRAY_HEALTH_TIMEOUT,
     };
-    use shadowshield_desktop_lib::ipc::protocol::{TrayHealthState, UNMONITORED_LABEL};
+    use shadowshield_desktop_lib::ipc::protocol::{
+        ClientAggregateState, TrayHealthState, UNMONITORED_LABEL,
+    };
     use shadowshield_desktop_lib::lifecycle::{
         CloseAction, ExitAction, ShowAction, TrayLifecycleState,
     };
@@ -58,19 +60,17 @@ mod unix_live_recovery {
 
     fn resolve_agent_binary() -> PathBuf {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let debug_bin = manifest_dir
-            .join("..")
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("debug")
-            .join("shadowshield-agent");
-        assert!(
-            debug_bin.exists(),
-            "Expected built shadowshield-agent at {:?}; run `cargo build --workspace` first",
-            debug_bin
+        let target_root = manifest_dir.join("..").join("..").join("..").join("target");
+        for profile in ["debug", "release"] {
+            let candidate = target_root.join(profile).join("shadowshield-agent");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        panic!(
+            "Expected built shadowshield-agent under {:?}/{{debug,release}}; run `cargo build --workspace` first",
+            target_root
         );
-        debug_bin
     }
 
     #[test]
@@ -104,15 +104,21 @@ mod unix_live_recovery {
 
         assert_eq!(first_status.state, TrayHealthState::Online);
         assert!(client.has_active_session());
-        assert_eq!(first_status.browser_protection, UNMONITORED_LABEL);
-        assert_eq!(first_status.ide_protection, UNMONITORED_LABEL);
+        assert_eq!(first_status.browser_protection, "Unknown");
+        assert_eq!(first_status.ide_protection, "Unknown");
+        let first_cs = first_status.client_status.as_ref().expect("client_status");
+        assert_eq!(first_cs.browser.state, ClientAggregateState::Unknown);
+        assert_eq!(first_cs.ide.state, ClientAggregateState::Unknown);
         let token_before = fs::read_to_string(&paths.token_path).expect("read initial token");
 
-        // Inject real daemon crash -> Offline (fail closed, session discarded)
+        // Inject real daemon crash -> Offline (fail closed, session and presence cleared)
         agent.crash();
         let offline_status = client.poll_health();
         assert_eq!(offline_status.state, TrayHealthState::Offline);
         assert!(!client.has_active_session());
+        assert!(offline_status.client_status.is_none());
+        assert_eq!(offline_status.browser_protection, UNMONITORED_LABEL);
+        assert_eq!(offline_status.ide_protection, UNMONITORED_LABEL);
 
         // Restart real agent -> rotates auth.token, desktop client recovers seamlessly
         std::thread::sleep(Duration::from_millis(80));

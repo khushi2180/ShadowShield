@@ -88,6 +88,7 @@ export interface HelloResponse {
     agent_version: string;
     protocol_version: number;
     compatible: boolean;
+    capabilities?: string[];
 }
 
 export interface HealthRequest {}
@@ -125,4 +126,66 @@ export interface InspectResponse {
     action: PolicyAction;
     sanitized_content: string | null;
     processing_duration_ms: number;
+}
+
+export const CAPABILITY_CLIENT_PRESENCE = 'client_presence';
+
+export type ClientType = 'browser' | 'ide';
+export type ClientReadiness = 'initializing' | 'ready' | 'degraded';
+export type ClientAggregateState =
+    | 'Connected'
+    | 'Degraded'
+    | 'Stale'
+    | 'Disconnected'
+    | 'Unknown';
+
+export interface RegisterClientRequest {
+    client_type: ClientType;
+    client_version: string;
+    readiness: ClientReadiness;
+}
+
+export interface RegisterClientResponse {
+    session_id: string;
+    heartbeat_interval_secs: number;
+    stale_threshold_secs: number;
+}
+
+export interface ClientHeartbeatRequest {
+    session_id: string;
+    readiness: ClientReadiness;
+}
+
+export interface ClientHeartbeatResponse {
+    session_id: string;
+    acknowledged: boolean;
+    stale_threshold_secs: number;
+}
+
+export interface UnregisterClientRequest {
+    session_id: string;
+}
+
+export interface UnregisterClientResponse {
+    session_id: string;
+    unregistered: boolean;
+}
+
+export interface GetClientStatusRequest {}
+
+export interface ClientGroupStatus {
+    state: ClientAggregateState;
+    connected_count: number;
+    degraded_count: number;
+    stale_count: number;
+    disconnected_count: number;
+    latest_heartbeat_age_ms: number | null;
+    reason: string;
+}
+
+export interface GetClientStatusResponse {
+    browser: ClientGroupStatus;
+    ide: ClientGroupStatus;
+    heartbeat_interval_secs: number;
+    stale_threshold_secs: number;
 }

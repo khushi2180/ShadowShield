@@ -5,6 +5,8 @@ import { RealIpcClient } from './ipc/real-client';
 import { VsCodeEnforcementController } from './controller/enforcement-controller';
 import { PromptViewProvider } from './ui/prompt-view-provider';
 import { LmCapabilityProbe } from './model/probe';
+import { IdePresenceManager } from './ipc/presence';
+import { ClientReadiness } from './ipc/protocol';
 
 export interface ExtensionActivationOptions {
     ipcClient?: IIpcClient;
@@ -14,6 +16,7 @@ export interface ExtensionActivationOptions {
 let activeClient: IIpcClient;
 let controller: VsCodeEnforcementController;
 let promptProvider: PromptViewProvider;
+let presenceManager: IdePresenceManager | undefined;
 
 export function activate(
     context: vscode.ExtensionContext,
@@ -26,6 +29,29 @@ export function activate(
     // Unit tests may explicitly inject an ipcClient via options.ipcClient.
     activeClient = options?.ipcClient || new RealIpcClient();
 
+    // Initialize enforcement controller
+    controller = new VsCodeEnforcementController(activeClient);
+
+    // Track IDE presence independently without touching inspection or dispatch tickets.
+    const extVersion =
+        typeof (context as any)?.extension?.packageJSON?.version === 'string'
+            ? (context as any).extension.packageJSON.version
+            : '0.1.0';
+    const readinessProvider = (): ClientReadiness => (vscodeRef?.lm ? 'ready' : 'degraded');
+    presenceManager = new IdePresenceManager(activeClient, {
+        clientVersion: extVersion,
+        readinessProvider,
+        reconnectIntervalMs: options?.ipcClient ? 0 : 15_000,
+    });
+    presenceManager.start();
+    if (Array.isArray(context?.subscriptions)) {
+        context.subscriptions.push({
+            dispose: () => {
+                void presenceManager?.stop();
+            },
+        });
+    }
+
     // Initiate non-blocking UDS connection on production activation so the client is warm;
     // VsCodeEnforcementController also triggers on-demand connect/reconnect on submission.
     if (!options?.ipcClient && typeof activeClient.connect === 'function') {
@@ -33,9 +59,6 @@ export function activate(
             // Defer error display until user action; submission paths always fail closed.
         });
     }
-
-    // Initialize enforcement controller
-    controller = new VsCodeEnforcementController(activeClient);
 
     // Register Webview View Provider for the controlled prompt composer
     promptProvider = new PromptViewProvider(controller, {
@@ -124,7 +147,19 @@ export function activate(
     }
 }
 
-export function deactivate(): void {
+export function deactivate(): void | Promise<void> {
+    const pm = presenceManager;
+    presenceManager = undefined;
+
+    if (activeClient instanceof RealIpcClient && pm) {
+        return pm.stop().finally(() => {
+            activeClient.disconnect();
+        });
+    }
+
+    if (pm) {
+        void pm.stop();
+    }
     if (activeClient) {
         activeClient.disconnect();
     }
@@ -137,5 +172,6 @@ export function _getInternalState() {
         mockClient: activeClient instanceof MockIpcClient ? activeClient : undefined,
         controller,
         promptProvider,
+        presenceManager,
     };
 }

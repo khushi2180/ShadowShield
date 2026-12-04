@@ -37,6 +37,7 @@ export interface HelloResponse {
   agent_version: string;
   protocol_version: number;
   compatible: boolean;
+  capabilities?: string[];
 }
 
 export interface HealthRequest {}

@@ -334,8 +334,14 @@ fn test_contract_constants_and_paths() {
     assert_eq!(TRAY_POLL_INTERVAL, Duration::from_secs(5));
 
     let paths = IpcPaths::from_runtime_dir(PathBuf::from("/tmp/ss-test-run"));
-    assert_eq!(paths.socket_path, PathBuf::from("/tmp/ss-test-run/agent.sock"));
-    assert_eq!(paths.token_path, PathBuf::from("/tmp/ss-test-run/auth.token"));
+    assert_eq!(
+        paths.socket_path,
+        PathBuf::from("/tmp/ss-test-run/agent.sock")
+    );
+    assert_eq!(
+        paths.token_path,
+        PathBuf::from("/tmp/ss-test-run/auth.token")
+    );
 }
 
 #[test]
@@ -443,7 +449,10 @@ fn test_missing_token_and_socket_unavailable() {
         .as_nanos();
     let temp_token = std::env::temp_dir().join(format!("ss-missing-{}.token", uniq));
     let _ = fs::remove_file(&temp_token);
-    assert_eq!(read_token_from_path(&temp_token), Err(ConnectError::TokenMissing));
+    assert_eq!(
+        read_token_from_path(&temp_token),
+        Err(ConnectError::TokenMissing)
+    );
 }
 
 #[test]

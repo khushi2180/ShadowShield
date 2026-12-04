@@ -2,8 +2,11 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use shadowshield_agent::ipc::framing::{read_frame, write_frame, write_message};
 use shadowshield_agent::ipc::{IpcClient, IpcServer, IpcServerConfig};
 use shadowshield_protocol::ipc::{
-    HealthRequest, HealthResponse, HelloRequest, HelloResponse, InspectRequest, IpcErrorPayload,
-    IpcErrorResponse, IpcRequest, IpcResponse,
+    ClientAggregateState, ClientGroupStatus, ClientHeartbeatRequest, ClientHeartbeatResponse,
+    ClientReadiness, ClientType, GetClientStatusRequest, GetClientStatusResponse, HealthRequest,
+    HealthResponse, HelloRequest, HelloResponse, InspectRequest, IpcErrorPayload, IpcErrorResponse,
+    IpcRequest, IpcResponse, RegisterClientRequest, RegisterClientResponse,
+    UnregisterClientRequest, UnregisterClientResponse, CAPABILITY_CLIENT_PRESENCE,
 };
 use std::fs;
 use std::io::Cursor;
@@ -155,6 +158,7 @@ fn test_golden_wire_hello_response() {
             agent_version: "0.1.0-dev".to_string(),
             protocol_version: 1,
             compatible: true,
+            capabilities: None,
         })
         .unwrap(),
     };
@@ -432,4 +436,113 @@ fn test_v1_native_messaging_hello_and_inspect_compatibility() {
         .unwrap()
         .unwrap();
     assert_eq!(read_req2.msg_type, "Inspect");
+}
+
+// -----------------------------------------------------------------------------
+// 8. M8 Client Presence & Capability Golden Wire Schemas
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_golden_wire_hello_response_with_capabilities() {
+    let resp = IpcResponse {
+        protocol_version: 1,
+        request_id: "hello-cap-001".to_string(),
+        msg_type: "HelloResponse".to_string(),
+        payload: serde_json::to_value(HelloResponse {
+            agent_version: "0.1.0-dev".to_string(),
+            protocol_version: 1,
+            compatible: true,
+            capabilities: Some(vec![CAPABILITY_CLIENT_PRESENCE.to_string()]),
+        })
+        .unwrap(),
+    };
+
+    let mut buf = Vec::new();
+    write_message(&mut buf, &resp).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&buf[4..]).unwrap();
+    assert_eq!(parsed["payload"]["capabilities"][0], "client_presence");
+}
+
+#[test]
+fn test_golden_wire_client_presence_messages() {
+    let reg = RegisterClientRequest {
+        client_type: ClientType::Ide,
+        client_version: "0.1.0".to_string(),
+        readiness: ClientReadiness::Ready,
+    };
+    let reg_json = serde_json::to_value(&reg).unwrap();
+    assert_eq!(reg_json["client_type"], "ide");
+    assert_eq!(reg_json["readiness"], "ready");
+
+    let reg_resp = RegisterClientResponse {
+        session_id: "sess_0123456789abcdef".to_string(),
+        heartbeat_interval_secs: 15,
+        stale_threshold_secs: 45,
+    };
+    let reg_resp_json = serde_json::to_value(&reg_resp).unwrap();
+    assert_eq!(reg_resp_json["heartbeat_interval_secs"], 15);
+    assert_eq!(reg_resp_json["stale_threshold_secs"], 45);
+
+    let hb = ClientHeartbeatRequest {
+        session_id: "sess_0123456789abcdef".to_string(),
+        readiness: ClientReadiness::Degraded,
+    };
+    let hb_json = serde_json::to_value(&hb).unwrap();
+    assert_eq!(hb_json["readiness"], "degraded");
+
+    let hb_resp = ClientHeartbeatResponse {
+        session_id: "sess_0123456789abcdef".to_string(),
+        acknowledged: true,
+        stale_threshold_secs: 45,
+    };
+    assert_eq!(
+        serde_json::to_value(&hb_resp).unwrap()["acknowledged"],
+        true
+    );
+
+    let unreg = UnregisterClientRequest {
+        session_id: "sess_0123456789abcdef".to_string(),
+    };
+    assert_eq!(
+        serde_json::to_value(&unreg).unwrap()["session_id"],
+        "sess_0123456789abcdef"
+    );
+
+    let unreg_resp = UnregisterClientResponse {
+        session_id: "sess_0123456789abcdef".to_string(),
+        unregistered: true,
+    };
+    assert_eq!(
+        serde_json::to_value(&unreg_resp).unwrap()["unregistered"],
+        true
+    );
+
+    let status_req = GetClientStatusRequest {};
+    assert!(serde_json::to_value(&status_req).unwrap().is_object());
+
+    let status_resp = GetClientStatusResponse {
+        browser: ClientGroupStatus {
+            state: ClientAggregateState::Connected,
+            connected_count: 1,
+            degraded_count: 0,
+            stale_count: 0,
+            disconnected_count: 0,
+            latest_heartbeat_age_ms: Some(120),
+            reason: "1 active instance".to_string(),
+        },
+        ide: ClientGroupStatus {
+            state: ClientAggregateState::Unknown,
+            connected_count: 0,
+            degraded_count: 0,
+            stale_count: 0,
+            disconnected_count: 0,
+            latest_heartbeat_age_ms: None,
+            reason: "No client has registered yet".to_string(),
+        },
+        heartbeat_interval_secs: 15,
+        stale_threshold_secs: 45,
+    };
+    let status_json = serde_json::to_value(&status_resp).unwrap();
+    assert_eq!(status_json["browser"]["state"], "Connected");
+    assert_eq!(status_json["ide"]["state"], "Unknown");
 }

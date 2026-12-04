@@ -69,6 +69,7 @@ export interface HelloResponse {
   agent_version: string;
   protocol_version: number;
   compatible: boolean;
+  capabilities?: string[];
 }
 
 export type HealthRequest = Record<string, never>;
@@ -77,6 +78,30 @@ export interface HealthResponse {
   agent_running: boolean;
   inspection_engine_available: boolean;
   protocol_version: number;
+}
+
+export type ClientAggregateState =
+  | 'Connected'
+  | 'Degraded'
+  | 'Stale'
+  | 'Disconnected'
+  | 'Unknown';
+
+export interface ClientGroupStatus {
+  state: ClientAggregateState;
+  connected_count: number;
+  degraded_count: number;
+  stale_count: number;
+  disconnected_count: number;
+  latest_heartbeat_age_ms: number | null;
+  reason: string;
+}
+
+export interface GetClientStatusResponse {
+  browser: ClientGroupStatus;
+  ide: ClientGroupStatus;
+  heartbeat_interval_secs: number;
+  stale_threshold_secs: number;
 }
 
 /**

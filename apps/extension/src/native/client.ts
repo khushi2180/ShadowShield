@@ -8,6 +8,10 @@ export class NativeClient {
   private reqCounter = 0;
   private readonly NATIVE_REQUEST_TIMEOUT_MS = 10000;
 
+  public isConnected(): boolean {
+    return this.port !== null;
+  }
+
   public connect() {
     if (this.port) return;
     this.port = chrome.runtime.connectNative(NATIVE_HOST_NAME);

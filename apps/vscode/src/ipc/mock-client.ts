@@ -8,7 +8,13 @@ import {
     InspectRequest,
     InspectResponse,
     AiAccessMode,
+    CAPABILITY_CLIENT_PRESENCE,
+    ClientHeartbeatResponse,
+    ClientReadiness,
+    ClientType,
     PROTOCOL_VERSION,
+    RegisterClientResponse,
+    UnregisterClientResponse,
 } from './protocol';
 
 /**
@@ -18,16 +24,62 @@ import {
 export class MockIpcClient implements IIpcClient {
     private connected = true;
     private artificialDelayMs = 0;
+    private capabilities: string[] = [CAPABILITY_CLIENT_PRESENCE];
+    private connectedListeners: Set<() => void> = new Set();
+    private disconnectedListeners: Set<() => void> = new Set();
+    private sessionCounter = 0;
+    public registeredSessions: Array<{ clientType: ClientType; clientVersion: string; readiness: ClientReadiness; sessionId: string }> = [];
+    public heartbeats: Array<{ sessionId: string; readiness: ClientReadiness }> = [];
+    public unregisteredSessions: string[] = [];
+    private registerHandler?: (
+        clientType: ClientType,
+        clientVersion: string,
+        readiness: ClientReadiness
+    ) => Promise<RegisterClientResponse>;
 
     private evaluateAiAccessHandler?: (req: EvaluateAiAccessRequest) => Promise<EvaluateAiAccessResponse>;
     private inspectHandler?: (req: InspectRequest) => Promise<InspectResponse>;
 
     public setConnected(connected: boolean): void {
+        const prev = this.connected;
         this.connected = connected;
+        if (!prev && connected) {
+            for (const cb of this.connectedListeners) cb();
+        } else if (prev && !connected) {
+            for (const cb of this.disconnectedListeners) cb();
+        }
     }
 
     public isConnected(): boolean {
         return this.connected;
+    }
+
+    public setCapabilities(capabilities: string[]): void {
+        this.capabilities = [...capabilities];
+    }
+
+    public getCapabilities(): string[] {
+        return [...this.capabilities];
+    }
+
+    public onConnected(listener: () => void): () => void {
+        this.connectedListeners.add(listener);
+        return () => this.connectedListeners.delete(listener);
+    }
+
+    public onDisconnected(listener: () => void): () => void {
+        this.disconnectedListeners.add(listener);
+        return () => this.disconnectedListeners.delete(listener);
+    }
+
+    public setRegisterClientHandler(
+        handler?: (
+            clientType: ClientType,
+            clientVersion: string,
+            readiness: ClientReadiness
+        ) => Promise<RegisterClientResponse>
+    ): void {
+        this.registerHandler = handler;
     }
 
     public setArtificialDelay(ms: number): void {
@@ -245,6 +297,54 @@ export class MockIpcClient implements IIpcClient {
     }
 
     public disconnect(): void {
+        const wasConnected = this.connected;
         this.connected = false;
+        if (wasConnected) {
+            for (const cb of this.disconnectedListeners) cb();
+        }
+    }
+
+    public async registerClient(
+        clientType: ClientType,
+        clientVersion: string,
+        readiness: ClientReadiness
+    ): Promise<RegisterClientResponse> {
+        if (!this.connected) throw new Error('Not connected to agent');
+        await this.maybeDelay();
+        if (this.registerHandler) {
+            return this.registerHandler(clientType, clientVersion, readiness);
+        }
+        this.sessionCounter++;
+        const sessionId = `mock-session-${this.sessionCounter}`;
+        this.registeredSessions.push({ clientType, clientVersion, readiness, sessionId });
+        return {
+            session_id: sessionId,
+            heartbeat_interval_secs: 15,
+            stale_threshold_secs: 45,
+        };
+    }
+
+    public async clientHeartbeat(
+        sessionId: string,
+        readiness: ClientReadiness
+    ): Promise<ClientHeartbeatResponse> {
+        if (!this.connected) throw new Error('Not connected to agent');
+        await this.maybeDelay();
+        this.heartbeats.push({ sessionId, readiness });
+        return {
+            session_id: sessionId,
+            acknowledged: true,
+            stale_threshold_secs: 45,
+        };
+    }
+
+    public async unregisterClient(sessionId: string): Promise<UnregisterClientResponse> {
+        if (!this.connected) throw new Error('Not connected to agent');
+        this.unregisteredSessions.push(sessionId);
+        await this.maybeDelay();
+        return {
+            session_id: sessionId,
+            unregistered: true,
+        };
     }
 }

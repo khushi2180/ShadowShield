@@ -1,8 +1,23 @@
-import { HealthResponse, IPC_CONSTANTS } from './ipc';
+import {
+  ClientGroupStatus,
+  GetClientStatusResponse,
+  HealthResponse,
+  IPC_CONSTANTS,
+} from './ipc';
 
 export type AgentConnectionState = 'Online' | 'Offline' | 'Stale' | 'Degraded';
 
-export type ProtectionScopeValue = 'Unknown (unmonitored)';
+export type ProtectionScopeValue = string;
+
+export interface SanitizedHealthStatusLike {
+  state: AgentConnectionState;
+  health: HealthResponse | null;
+  agent_version: string | null;
+  browser_protection: string;
+  ide_protection: string;
+  status_reason: string;
+  client_status?: GetClientStatusResponse | null;
+}
 
 export interface StatusDisplayMeta {
   state: AgentConnectionState;
@@ -28,12 +43,39 @@ export interface DesktopStatusSnapshot {
   inspectionEngineAvailable: boolean;
   browserProtection: ProtectionScopeValue;
   ideProtection: ProtectionScopeValue;
+  clientStatus: GetClientStatusResponse | null;
   lastCheckedIso: string;
   lastSuccessfulPollIso: string | null;
   events: OperationalEvent[];
 }
 
 export const PROTECTION_UNMONITORED_LABEL: ProtectionScopeValue = 'Unknown (unmonitored)';
+
+export function formatHeartbeatAge(ageMs: number | null | undefined): string {
+  if (typeof ageMs !== 'number' || !Number.isFinite(ageMs) || ageMs < 0) {
+    return 'No recent heartbeat';
+  }
+  if (ageMs < 1000) {
+    return 'Heartbeat <1s ago';
+  }
+  const secs = Math.round(ageMs / 1000);
+  return `Heartbeat ${secs}s ago`;
+}
+
+export function formatClientGroupDetail(group: ClientGroupStatus): string {
+  const parts: string[] = [];
+  if (group.connected_count > 0) parts.push(`${group.connected_count} connected`);
+  if (group.degraded_count > 0) parts.push(`${group.degraded_count} degraded`);
+  if (group.stale_count > 0) parts.push(`${group.stale_count} stale`);
+  if (group.disconnected_count > 0) parts.push(`${group.disconnected_count} disconnected`);
+  if (parts.length === 0) {
+    return group.reason || 'No active instances';
+  }
+  if (group.latest_heartbeat_age_ms !== null) {
+    parts.push(formatHeartbeatAge(group.latest_heartbeat_age_ms));
+  }
+  return parts.join(' • ');
+}
 
 export const STATUS_DISPLAY_MAP: Record<AgentConnectionState, StatusDisplayMeta> = {
   Online: {

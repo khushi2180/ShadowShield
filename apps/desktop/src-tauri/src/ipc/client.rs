@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use super::framing::{read_message, write_message, FramingError};
 use super::protocol::{
-    AuthenticateRequest, AuthenticateResponse, HealthRequest, HealthResponse, HelloRequest,
+    AuthenticateRequest, AuthenticateResponse, ClientAggregateState, ClientGroupStatus,
+    GetClientStatusRequest, GetClientStatusResponse, HealthRequest, HealthResponse, HelloRequest,
     HelloResponse, IpcErrorPayload, IpcRequest, SanitizedHealthStatus, TokenSecret,
-    TrayHealthState, PROTOCOL_VERSION, UNMONITORED_LABEL,
+    TrayHealthState, CAPABILITY_CLIENT_PRESENCE, PROTOCOL_VERSION, UNMONITORED_LABEL,
 };
 
 pub const TRAY_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -39,7 +40,9 @@ impl IpcPaths {
 /// Returns the canonical contract runtime directory:
 /// `~/Library/Application Support/ShadowShield/run/` on macOS.
 pub fn default_runtime_dir() -> PathBuf {
-    if let Ok(home) = env::var("HOME") {
+    if let Ok(dir) = env::var("SHADOWSHIELD_RUNTIME_DIR") {
+        PathBuf::from(dir)
+    } else if let Ok(home) = env::var("HOME") {
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
@@ -200,6 +203,7 @@ struct RawEnvelope {
 struct ActiveSession {
     stream: Box<dyn IpcStream>,
     agent_version: String,
+    supports_presence: bool,
 }
 
 enum StepFailure {
@@ -229,7 +233,14 @@ impl ReconnectBackoff {
     }
 
     fn should_attempt(&self, now: Instant) -> bool {
-        self.next_retry_at.map_or(true, |retry_at| now >= retry_at)
+        self.next_retry_at.is_none_or(|retry_at| now >= retry_at)
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+        self.last_failure_state = TrayHealthState::Offline;
+        self.last_failure_reason = "Agent socket unavailable";
     }
 
     fn record_success(&mut self) {
@@ -310,6 +321,12 @@ impl<T: IpcTransport> IpcHealthClient<T> {
         self.session = None;
     }
 
+    /// Resets transient failure backoff so an immediate health probe executes right after agent start/restart.
+    pub fn reset_backoff(&mut self) {
+        self.session = None;
+        self.backoff.reset();
+    }
+
     fn next_request_id(&mut self, prefix: &str) -> String {
         self.request_counter += 1;
         format!("{}-{}", prefix, self.request_counter)
@@ -332,6 +349,7 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                     None,
                     None,
                     self.backoff.last_failure_reason,
+                    None,
                 );
             }
 
@@ -342,12 +360,12 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                 Err(StepFailure::Stale(reason)) => {
                     self.backoff
                         .record_failure(now, TrayHealthState::Stale, reason);
-                    return sanitized_status(TrayHealthState::Stale, None, None, reason);
+                    return sanitized_status(TrayHealthState::Stale, None, None, reason, None);
                 }
                 Err(StepFailure::Offline(reason)) => {
                     self.backoff
                         .record_failure(now, TrayHealthState::Offline, reason);
-                    return sanitized_status(TrayHealthState::Offline, None, None, reason);
+                    return sanitized_status(TrayHealthState::Offline, None, None, reason, None);
                 }
             }
         }
@@ -359,7 +377,7 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                 let reason = "Health check exceeded 3000 ms timeout";
                 self.backoff
                     .record_failure(now, TrayHealthState::Stale, reason);
-                return sanitized_status(TrayHealthState::Stale, None, None, reason);
+                return sanitized_status(TrayHealthState::Stale, None, None, reason, None);
             }
         };
 
@@ -371,7 +389,7 @@ impl<T: IpcTransport> IpcHealthClient<T> {
             payload: serde_json::to_value(HealthRequest {}).unwrap_or(serde_json::json!({})),
         };
 
-        let (health_res, agent_version) = {
+        let (health_res, agent_version, supports_presence) = {
             let session = match self.session.as_mut() {
                 Some(s) => s,
                 None => {
@@ -380,6 +398,7 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                         None,
                         None,
                         "Agent session unavailable",
+                        None,
                     );
                 }
             };
@@ -389,7 +408,7 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                 let reason = "Agent socket unavailable";
                 self.backoff
                     .record_failure(now, TrayHealthState::Offline, reason);
-                return sanitized_status(TrayHealthState::Offline, None, None, reason);
+                return sanitized_status(TrayHealthState::Offline, None, None, reason, None);
             }
 
             let res = send_and_expect(
@@ -399,7 +418,11 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                 "HealthResponse",
                 deadline,
             );
-            (res, session.agent_version.clone())
+            (
+                res,
+                session.agent_version.clone(),
+                session.supports_presence,
+            )
         };
 
         match health_res {
@@ -411,7 +434,13 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                         let reason = "Malformed HealthResponse payload";
                         self.backoff
                             .record_failure(now, TrayHealthState::Offline, reason);
-                        return sanitized_status(TrayHealthState::Offline, None, None, reason);
+                        return sanitized_status(
+                            TrayHealthState::Offline,
+                            None,
+                            None,
+                            reason,
+                            None,
+                        );
                     }
                 };
 
@@ -420,7 +449,7 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                     let reason = "Protocol version mismatch";
                     self.backoff
                         .record_failure(now, TrayHealthState::Offline, reason);
-                    return sanitized_status(TrayHealthState::Offline, None, None, reason);
+                    return sanitized_status(TrayHealthState::Offline, None, None, reason, None);
                 }
 
                 let state = if !health.agent_running {
@@ -438,23 +467,72 @@ impl<T: IpcTransport> IpcHealthClient<T> {
                     TrayHealthState::Stale => "Health check timed out",
                 };
 
+                let mut client_status: Option<GetClientStatusResponse> = None;
+                if health.agent_running && supports_presence {
+                    if let Some(status_rem) = remaining_until(deadline) {
+                        let status_req_id = self.next_request_id("tray-clients");
+                        if let Some(session) = self.session.as_mut() {
+                            if session.stream.set_timeout(status_rem).is_ok() {
+                                match query_client_status(
+                                    session.stream.as_mut(),
+                                    &status_req_id,
+                                    deadline,
+                                ) {
+                                    Ok(Some(cs)) => client_status = Some(cs),
+                                    Ok(None) => {
+                                        // Legacy or unsupported GetClientStatus fallback
+                                        session.supports_presence = false;
+                                    }
+                                    Err(StepFailure::Stale(stale_reason)) => {
+                                        self.session = None;
+                                        self.backoff.record_failure(
+                                            now,
+                                            TrayHealthState::Stale,
+                                            stale_reason,
+                                        );
+                                        return sanitized_status(
+                                            TrayHealthState::Stale,
+                                            None,
+                                            None,
+                                            stale_reason,
+                                            None,
+                                        );
+                                    }
+                                    Err(StepFailure::Offline(_)) => {
+                                        // Socket interrupted during GetClientStatus; do not report stale presence
+                                        self.session = None;
+                                        client_status = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if !health.agent_running {
                     self.session = None;
+                    client_status = None;
                 }
                 self.backoff.record_success();
-                sanitized_status(state, Some(health), Some(agent_version), reason)
+                sanitized_status(
+                    state,
+                    Some(health),
+                    Some(agent_version),
+                    reason,
+                    client_status,
+                )
             }
             Err(StepFailure::Stale(reason)) => {
                 self.session = None;
                 self.backoff
                     .record_failure(now, TrayHealthState::Stale, reason);
-                sanitized_status(TrayHealthState::Stale, None, None, reason)
+                sanitized_status(TrayHealthState::Stale, None, None, reason, None)
             }
             Err(StepFailure::Offline(reason)) => {
                 self.session = None;
                 self.backoff
                     .record_failure(now, TrayHealthState::Offline, reason);
-                sanitized_status(TrayHealthState::Offline, None, None, reason)
+                sanitized_status(TrayHealthState::Offline, None, None, reason, None)
             }
         }
     }
@@ -534,9 +612,15 @@ impl<T: IpcTransport> IpcHealthClient<T> {
             return Err(StepFailure::Offline("Protocol version mismatch"));
         }
 
+        let supports_presence = hello_resp
+            .capabilities
+            .as_deref()
+            .is_some_and(|caps| caps.iter().any(|c| c == CAPABILITY_CLIENT_PRESENCE));
+
         Ok(ActiveSession {
             stream,
             agent_version: hello_resp.agent_version,
+            supports_presence,
         })
     }
 }
@@ -618,18 +702,109 @@ fn map_error_code(code: &str) -> &'static str {
     }
 }
 
+fn query_client_status(
+    stream: &mut dyn IpcStream,
+    req_id: &str,
+    deadline: Instant,
+) -> Result<Option<GetClientStatusResponse>, StepFailure> {
+    if Instant::now() >= deadline {
+        return Err(StepFailure::Stale("Health check exceeded 3000 ms timeout"));
+    }
+
+    let req = IpcRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: req_id.to_string(),
+        msg_type: "GetClientStatus".to_string(),
+        payload: serde_json::to_value(GetClientStatusRequest {}).unwrap_or(serde_json::json!({})),
+    };
+
+    write_message(stream, &req).map_err(|e| match e {
+        FramingError::TimedOut => StepFailure::Stale("Health check exceeded 3000 ms timeout"),
+        _ => StepFailure::Offline("Agent connection lost"),
+    })?;
+
+    if Instant::now() >= deadline {
+        return Err(StepFailure::Stale("Health check exceeded 3000 ms timeout"));
+    }
+
+    let env: RawEnvelope = read_message(stream).map_err(|e| match e {
+        FramingError::TimedOut => StepFailure::Stale("Health check exceeded 3000 ms timeout"),
+        _ => StepFailure::Offline("Agent connection lost"),
+    })?;
+
+    if Instant::now() >= deadline {
+        return Err(StepFailure::Stale("Health check exceeded 3000 ms timeout"));
+    }
+
+    if env.msg_type == "Error" {
+        if let Ok(err_payload) = serde_json::from_value::<IpcErrorPayload>(env.payload) {
+            if err_payload.code == "invalid_request" || err_payload.code == "unsupported_protocol" {
+                return Ok(None);
+            }
+            return Err(StepFailure::Offline(map_error_code(&err_payload.code)));
+        }
+        return Err(StepFailure::Offline("Malformed IPC error response"));
+    }
+
+    if env.request_id.as_deref() != Some(req_id) || env.msg_type != "GetClientStatusResponse" {
+        return Err(StepFailure::Offline("Unexpected IPC response type"));
+    }
+
+    let parsed: GetClientStatusResponse = serde_json::from_value(env.payload)
+        .map_err(|_| StepFailure::Offline("Malformed GetClientStatusResponse payload"))?;
+    Ok(Some(parsed))
+}
+
+fn format_client_group_label(group: &ClientGroupStatus) -> String {
+    match group.state {
+        ClientAggregateState::Connected => {
+            if group.stale_count > 0 {
+                format!(
+                    "Connected ({}, {} stale)",
+                    group.connected_count, group.stale_count
+                )
+            } else {
+                format!("Connected ({})", group.connected_count.max(1))
+            }
+        }
+        ClientAggregateState::Degraded => {
+            if group.connected_count > 0 {
+                format!(
+                    "Degraded ({} degraded, {} ok)",
+                    group.degraded_count, group.connected_count
+                )
+            } else {
+                format!("Degraded ({})", group.degraded_count.max(1))
+            }
+        }
+        ClientAggregateState::Stale => "Stale".to_string(),
+        ClientAggregateState::Disconnected => "Disconnected".to_string(),
+        ClientAggregateState::Unknown => "Unknown".to_string(),
+    }
+}
+
 fn sanitized_status(
     state: TrayHealthState,
     health: Option<HealthResponse>,
     agent_version: Option<String>,
     reason: &str,
+    client_status: Option<GetClientStatusResponse>,
 ) -> SanitizedHealthStatus {
+    let (browser_protection, ide_protection) = match &client_status {
+        Some(cs) => (
+            format_client_group_label(&cs.browser),
+            format_client_group_label(&cs.ide),
+        ),
+        None => (UNMONITORED_LABEL.to_string(), UNMONITORED_LABEL.to_string()),
+    };
+
     SanitizedHealthStatus {
         state,
         health,
         agent_version,
-        browser_protection: UNMONITORED_LABEL.to_string(),
-        ide_protection: UNMONITORED_LABEL.to_string(),
+        browser_protection,
+        ide_protection,
         status_reason: reason.to_string(),
+        client_status,
     }
 }

@@ -4,5 +4,6 @@ packages:
   - 'apps/dashboard'
   - 'apps/server'
   - 'apps/vscode'
+  - 'apps/desktop'
 allowBuilds:
   esbuild: true
