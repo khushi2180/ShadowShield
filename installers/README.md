@@ -1,28 +1,22 @@
 # ShadowShield Native Messaging Installation
 
-This directory contains the Native Messaging manifest templates required to register the ShadowShield background agent with the browser.
+This directory contains Native Messaging host manifest templates for Chrome / Chromium integrations.
 
-## macOS
+## macOS (ShadowShield v2.0.0)
 
-### Chrome / Chromium
+**Recommended (End Users):** Open `ShadowShield.app` -> **Integrations** tab, enter your 32-character Chrome Extension ID, and click **Install / Repair Native Host**. ShadowShield validates the ID format and writes `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.shadowshield.agent.json` pointing to the bundled `shadowshield-native-host` binary automatically.
 
-1. Modify `macos/native-messaging/com.shadowshield.agent.json` to ensure the `path` correctly points to the absolute path of the built `shadowshield-agent` binary.
-2. Copy the manifest file to the correct directory:
+**Manual / Developer Setup:**
+1. Run the helper script with your unpacked Chrome Extension ID:
    ```bash
-   cp macos/native-messaging/com.shadowshield.agent.json ~/Library/Application\ Support/Google/Chrome/NativeMessagingHosts/
+   ./scripts/setup-native-host-macos.sh <CHROME_EXTENSION_ID>
    ```
-*(For system-wide installation, use `/Library/Google/Chrome/NativeMessagingHosts/`)*
-
-## Windows
-
-### Chrome / Chromium
-
-1. Modify `windows/native-messaging/com.shadowshield.agent.json` to ensure the `path` points to the absolute path of the built `shadowshield-agent.exe` (use double backslashes `\\`).
-2. Register the manifest in the Windows Registry. You can run the following command in Command Prompt (as Administrator for system-wide, or as regular user for current user):
-   ```cmd
-   REG ADD "HKCU\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.shadowshield.agent" /ve /t REG_SZ /d "C:\path\to\ShadowShield\installers\windows\native-messaging\com.shadowshield.agent.json" /f
+   Or edit `installers/macos/native-messaging/com.shadowshield.agent.json` so `"path"` points to the absolute executable path of `shadowshield-native-host` (NOT `shadowshield-agent`), and `"allowed_origins"` includes `"chrome-extension://<CHROME_EXTENSION_ID>/"`.
+2. Copy the manifest to:
+   ```bash
+   ~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.shadowshield.agent.json
    ```
 
-## Allowed Origins
+## Windows (Deferred / Post-v2.0.0)
 
-Ensure the `allowed_origins` array in the manifest contains the actual extension ID assigned by the browser (e.g., `chrome-extension://<EXTENSION_ID>/`).
+`installers/windows/native-messaging/com.shadowshield.agent.json` is retained as a future template only. Windows installers and runtime distribution are not part of ShadowShield v2.0.0.

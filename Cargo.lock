@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "shadowshield-agent"
-version = "0.1.0-dev"
+version = "2.0.0"
 dependencies = [
  "byteorder",
  "env_logger",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "shadowshield-core"
-version = "0.1.0-dev"
+version = "2.0.0"
 dependencies = [
  "log",
  "serde",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "shadowshield-detectors"
-version = "0.1.0-dev"
+version = "2.0.0"
 dependencies = [
  "base64",
  "regex",
@@ -492,11 +492,11 @@ dependencies = [
 
 [[package]]
 name = "shadowshield-ml-runtime"
-version = "0.1.0-dev"
+version = "2.0.0"
 
 [[package]]
 name = "shadowshield-protocol"
-version = "0.1.0-dev"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",

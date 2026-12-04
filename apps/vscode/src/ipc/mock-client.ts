@@ -227,7 +227,7 @@ export class MockIpcClient implements IIpcClient {
         if (!this.connected) throw new Error('Not connected to agent');
         await this.maybeDelay();
         return {
-            agent_version: '0.1.0-dev',
+            agent_version: '2.0.0',
             protocol_version: PROTOCOL_VERSION,
             compatible: true,
         };

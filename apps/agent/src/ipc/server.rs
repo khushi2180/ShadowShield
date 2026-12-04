@@ -26,7 +26,7 @@ use super::transport::{
 };
 
 const PROTOCOL_VERSION: u32 = 1;
-const AGENT_VERSION: &str = "0.1.0-dev";
+const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_MAX_CLIENTS: usize = 16;
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);

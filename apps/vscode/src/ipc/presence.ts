@@ -41,7 +41,7 @@ export class IdePresenceManager {
 
     constructor(client: IIpcClient, options?: IdePresenceOptions) {
         this.client = client;
-        this.clientVersion = options?.clientVersion || '0.1.0';
+        this.clientVersion = options?.clientVersion || '2.0.0';
         this.readinessProvider = options?.readinessProvider || (() => 'ready');
         this.heartbeatIntervalOverrideMs = options?.heartbeatIntervalMs;
         this.reconnectIntervalMs = options?.reconnectIntervalMs ?? DEFAULT_RECONNECT_INTERVAL_MS;

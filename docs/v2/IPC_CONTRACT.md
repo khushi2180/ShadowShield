@@ -1,7 +1,7 @@
 # ShadowShield V2 — Unified IPC Contract
 
-**Status:** Proposed — Awaiting Three-Member Sign-Off (Krish, Khushi, Keshav)  
-**Protocol Version:** `1`  
+**Status:** Frozen Contract (ShadowShield v2.0.0 — Approved across Rust Agent, VS Code Extension, Chrome Extension, and Desktop Control Center)
+**Protocol Version:** `1` *(unchanged for wire compatibility in ShadowShield v2.0.0)*
 **Base Implementation:** Crate `shadowshield-protocol` (`crates/protocol/src/ipc.rs` and `crates/protocol/src/lib.rs`)
 
 ---
@@ -13,8 +13,8 @@ ShadowShield V2 extends endpoint AI Data Loss Prevention from the Chrome browser
 ### 1.1 Components & Roles
 - **Rust Agent Daemon (`apps/agent`)** — *Owner: Krish*: Owns the inspection engine (`Inspector`), detection rules, risk calculation, policy enforcement authority, and the secure local IPC server.
 - **VS Code Extension (`apps/vscode`)** — *Owner: Khushi*: Provides a controlled prompt submission workflow for developers, intercepting developer-initiated prompts before dispatch to AI destinations.
-- **Desktop Tray UI (`apps/desktop`)** — *Owner: Keshav*: Provides system-wide agent liveness monitoring, inspection engine status display, and user-facing notifications.
-- **Chrome Extension Native Host (`shadowshield-native-host`)** — *Owner: Krish*: Existing V1 Chrome browser integration running over standard I/O pipes (`stdio`), completely unchanged.
+- **Desktop Control Center (`apps/desktop`)** — *Owner: Keshav*: Provides system-wide agent liveness monitoring, bundled sidecar lifecycle management, guided Chrome/VS Code setup, Launch All orchestration, and non-sensitive status notifications.
+- **Chrome Extension Native Host (`shadowshield-native-host`)** — *Owner: Krish*: Runs independently over standard Chrome `stdin`/`stdout` Native Messaging pipes (`run_host_mode()`), with best-effort UDS browser presence registration when `shadowshield-agent` is online.
 
 ### 1.2 Trust Boundary & Threat Model
 
@@ -50,7 +50,7 @@ ShadowShield V2 extends endpoint AI Data Loss Prevention from the Chrome browser
 ```
 
 #### Security Guarantees & Explicit Limitations
-1. **Multi-User Isolation (Enforced):** Unix file permissions (`0700` directory, `0600` socket) combined with kernel-level peer credential validation (`getpeereid`) prevent any process running under a different user or unprivileged daemon (e.g. `nobody`) from connecting to or reading the socket.
+1. **Multi-User Isolation (Enforced):** Unix file permissions (`0700` directory, `0600` socket) combined with kernel-level peer credential validation (`getpeereid` on macOS/BSD; `getsockopt(..., SOL_SOCKET, SO_PEERCRED, ...)` on Linux CI) prevent any process running under a different user or unprivileged daemon (e.g. `nobody`) from connecting to or reading the socket.
 2. **Network Evasion & CSRF Immunity (Enforced):** Because no TCP localhost port is opened, remote websites and browser tabs cannot probe, scan, or execute cross-site requests (CSRF / DNS-rebinding) against the agent.
 3. **Same-User Client Authorization (MVP Model):**
    - The agent requires the client to present an ephemeral 256-bit random session token stored in `auth.token` (permissions `0600`).
@@ -263,7 +263,7 @@ Negotiates protocol compatibility.
 - **Request Payload (`HelloRequest`):**
   ```json
   {
-    "extension_version": "0.1.0",
+    "extension_version": "2.0.0",
     "protocol_version": 1
   }
   ```
@@ -271,7 +271,7 @@ Negotiates protocol compatibility.
 - **Response Payload (`HelloResponse`):**
   ```json
   {
-    "agent_version": "0.1.0-dev",
+    "agent_version": "2.0.0",
     "protocol_version": 1,
     "compatible": true,
     "capabilities": ["client_presence"]
@@ -386,7 +386,7 @@ Registers an authenticated client presence session after `Authenticate -> Hello`
   ```json
   {
     "client_type": "ide",
-    "client_version": "0.1.0",
+    "client_version": "2.0.0",
     "readiness": "ready"
   }
   ```

@@ -6,7 +6,7 @@ const client = new NativeClient();
 
 export function ensureNativeHandshake(
   nativeClient: NativeClient,
-  extensionVersion: string = chrome.runtime.getManifest?.().version ?? "0.1.0"
+  extensionVersion: string = chrome.runtime.getManifest?.().version ?? "2.0.0"
 ): void {
   const needsHandshake = !nativeClient.isConnected();
   nativeClient.connect();

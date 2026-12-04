@@ -1,8 +1,8 @@
 {
   "name": "@shadowshield/desktop",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "ShadowShield V2 Desktop Tray & Status UI",
+  "description": "ShadowShield Control Center & Launcher",
   "type": "module",
   "scripts": {
     "dev": "vite",

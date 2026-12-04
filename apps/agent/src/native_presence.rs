@@ -13,7 +13,7 @@ use crate::ipc::transport::default_runtime_dir;
 use crate::ipc::IpcClient;
 
 const NATIVE_HOST_PROTOCOL_VERSION: u32 = 1;
-const DEFAULT_EXTENSION_VERSION: &str = "0.1.0";
+const DEFAULT_EXTENSION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Configuration for best-effort browser presence reporting from `shadowshield-native-host` to `shadowshield-agent`.
 #[derive(Debug, Clone)]

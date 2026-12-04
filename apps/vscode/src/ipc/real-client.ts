@@ -214,7 +214,7 @@ export class RealIpcClient implements IIpcClient {
             this.authenticated = true;
 
             // Second message: Hello
-            const helloResp = await this.hello('0.1.0');
+            const helloResp = await this.hello('2.0.0');
             if (helloResp.protocol_version !== PROTOCOL_VERSION || !helloResp.compatible) {
                 throw new Error(
                     `unsupported_protocol: Incompatible protocol version ${helloResp.protocol_version}`
