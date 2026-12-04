@@ -2,7 +2,7 @@
   "name": "shadowshield-vscode",
   "displayName": "ShadowShield — Controlled AI Workflow",
   "description": "Enterprise AI Governance & DLP Protection for VS Code Prompts",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "publisher": "shadowshield",
   "engines": {

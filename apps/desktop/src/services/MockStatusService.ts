@@ -134,7 +134,7 @@ export class MockStatusService implements StatusService {
       return {
         connected: false,
         health: null,
-        agentVersion: '0.1.0-mock',
+        agentVersion: '2.0.0-mock',
       };
     }
 
@@ -152,7 +152,7 @@ export class MockStatusService implements StatusService {
     return {
       connected: true,
       health: response.payload,
-      agentVersion: '0.1.0-mock',
+      agentVersion: '2.0.0-mock',
       browserProtection: this.clientStatus
         ? formatMockGroupLabel(this.clientStatus.browser)
         : PROTECTION_UNMONITORED_LABEL,

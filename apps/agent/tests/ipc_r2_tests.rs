@@ -803,7 +803,7 @@ fn test_20_v1_native_messaging_compatibility() {
     assert_eq!(hello_resp.msg_type, "HelloResponse");
     let hello_payload: HelloResponse = serde_json::from_value(hello_resp.payload).unwrap();
     assert!(hello_payload.compatible);
-    assert_eq!(hello_payload.agent_version, "0.1.0-dev");
+    assert_eq!(hello_payload.agent_version, "2.0.0");
 
     // 2. Inspect request in native host mode
     let inspect_req = IpcRequest {

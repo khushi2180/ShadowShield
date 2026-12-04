@@ -36,7 +36,7 @@ export function activate(
     const extVersion =
         typeof (context as any)?.extension?.packageJSON?.version === 'string'
             ? (context as any).extension.packageJSON.version
-            : '0.1.0';
+            : '2.0.0';
     const readinessProvider = (): ClientReadiness => (vscodeRef?.lm ? 'ready' : 'degraded');
     presenceManager = new IdePresenceManager(activeClient, {
         clientVersion: extVersion,

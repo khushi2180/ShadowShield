@@ -71,10 +71,10 @@ fn test_valid_authenticate_and_hello() {
     assert!(auth_ok);
 
     // 2. Hello
-    let hello_resp = client.hello("0.1.0", 1).expect("hello");
+    let hello_resp = client.hello("2.0.0", 1).expect("hello");
     assert!(hello_resp.compatible);
     assert_eq!(hello_resp.protocol_version, 1);
-    assert_eq!(hello_resp.agent_version, "0.1.0-dev");
+    assert_eq!(hello_resp.agent_version, "2.0.0");
 
     shutdown_handle.shutdown();
     server_handle.join().expect("server join");

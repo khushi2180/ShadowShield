@@ -101,7 +101,7 @@ const sendNext = () => {
       protocol_version: 1,
       request_id: 'startup-hello-2',
       type: 'Hello',
-      payload: { extension_version: '0.1.0', protocol_version: 1 },
+      payload: { extension_version: '2.0.0', protocol_version: 1 },
     }));
   } else if (step === 2) {
     client.write(encodeFrame({

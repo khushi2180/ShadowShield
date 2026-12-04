@@ -11,7 +11,7 @@ use crate::native_messaging::{read_message, write_message, NativeMessagingError}
 use crate::native_presence::{NativeHostPresenceReporter, NativePresenceConfig};
 
 const PROTOCOL_VERSION: u32 = 1;
-const AGENT_VERSION: &str = "0.1.0-dev";
+const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn run_host_mode() {
     let stdin = io::stdin();

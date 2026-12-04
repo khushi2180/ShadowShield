@@ -16,7 +16,7 @@ if (!fs.existsSync(bundlePath)) {
 }
 
 const name = String(rawPkg.name || 'shadowshield-vscode');
-const version = String(rawPkg.version || '0.1.0');
+const version = String(rawPkg.version || '2.0.0');
 const publisher = String(rawPkg.publisher || 'shadowshield');
 const displayName = String(rawPkg.displayName || 'ShadowShield — Controlled AI Workflow');
 const description = String(rawPkg.description || '');
