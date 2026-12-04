@@ -1,37 +1,34 @@
 # System Overview
 
-ShadowShield comprises several conceptual boundaries:
+ShadowShield v2.0.0 is a local-first endpoint AI Data Loss Prevention (DLP) and governance platform organized across modular Rust crates and client integrations:
 
-* **agent**: The background daemon handling inspection execution.
-* **tray**: The UI (Windows tray, macOS menu bar) providing status and settings.
-* **extension**: A browser extension (Manifest V3) that observes user inputs bound for AI services.
-* **core**: The security logic orchestrating detection and policy application.
-* **detectors**: Implementations of algorithms matching patterns (secrets, PII, etc.).
-* **ML runtime**: The engine (future) that runs local model inference using ONNX.
-* **backend**: A future cloud control plane for centralized policy.
-* **dashboard**: A future web interface for managing the platform.
+- **`apps/agent` (`shadowshield-agent` & `shadowshield-native-host`):**
+  - `shadowshield-agent`: Headless local AF_UNIX daemon (`agent.sock`, `0700` dir, `0600` socket + ephemeral `0600` 256-bit `auth.token`, `flock` lock, same-UID `getpeereid` / `SO_PEERCRED` verification) serving inspection, AI governance, health, and M8 client presence (`RegisterClient` / `ClientHeartbeat` / `UnregisterClient` / `GetClientStatus`).
+  - `shadowshield-native-host`: Dedicated Chromium stdio Native Messaging binary spawned independently by Google Chrome (`run_host_mode()`), running the same deterministic `Inspector` locally plus best-effort UDS browser presence reporting when `shadowshield-agent` is online.
+- **`apps/vscode` (`shadowshield-vscode`):** Controlled VS Code Prompt Composer webview integrating multi-turn full-context DLP inspection over authenticated AF_UNIX IPC and single-use authorized dispatch to exact `vscode.lm` GitHub Copilot models.
+- **`apps/desktop` (`ShadowShield.app`):** Resizable Tauri v2 macOS Control Center and menu-bar tray launcher managing bundled `shadowshield-agent` lifecycle, authenticated health/presence monitoring, guided Chrome Native Messaging and `.vsix` setup, `Launch All`, sanitized diagnostics, and non-sensitive settings.
+- **`apps/extension` (`ShadowShield` MV3):** Browser extension intercepting ChatGPT, Claude, and Gemini prompts and enforcing decisions returned by `shadowshield-native-host`.
+- **`crates/core`:** Security orchestration (`Inspector`), deterministic `RiskEngine`, `PolicyEngine`, `AiServiceRegistry`/`AiAccessPolicy`, and UTF-8 `RedactionEngine`.
+- **`crates/detectors`:** 15 isolated pattern and validation-aware detectors (`aadhaar`, `aws`, `database`, `email`, `github`, `google`, `ipv4`, `ipv6`, `jwt`, `pan`, `payment_card`, `phone`, `private_key`, `slack`, `stripe`).
+- **`crates/protocol`:** Canonical wire types, IPC v1 message envelopes, `SensitiveText`, and `AiServiceId` validation.
+- **`crates/ml-runtime`:** Workspace placeholder crate reserved for future local ML inference (inactive in v2.0.0).
 
 ## Architecture
 
 ```text
-+-------------------+
-|      Browser      |
-|  +-------------+  |
-|  |  Extension  |  |
-|  +------+------+  |
-+---------|---------+
-          |
-    Native Messaging
-          |
-+---------v---------+
-|   ShadowShield    |
-|       Agent       |
-|  +-------------+  |
-|  |    Core     |  |
-|  +-------------+  |
-|  |  Detectors  |  |
-|  +-------------+  |
-|  | ML Runtime  |  |
-|  +-------------+  |
-+-------------------+
++--------------------+     stdio pipes     +---------------------------+
+| Google Chrome      | <=================> | shadowshield-native-host  |
+| MV3 Extension      |                     | (crates/core + detectors) |
++--------------------+                     +-------------+-------------+
+                                                         | best-effort presence
+                                                         v (AF_UNIX UDS)
++--------------------+   AF_UNIX UDS +    +--------------+-------------+
+| VS Code Extension  | <================> | shadowshield-agent         |
+| (apps/vscode)      |    auth.token      | (Inspector, Policy,        |
++--------------------+                    |  Presence Registry)        |
+                                          +--------------+-------------+
++--------------------+   AF_UNIX UDS +                   ^
+| ShadowShield.app   | <=================================+
+| (apps/desktop)     |   Health + GetClientStatus + Lifecycle
++--------------------+
 ```

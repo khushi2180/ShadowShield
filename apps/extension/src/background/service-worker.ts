@@ -1,41 +1,58 @@
 import { NativeClient } from '../native/client';
-import { HelloRequest, HelloResponse } from '../native/protocol';
+import { HelloRequest, HelloResponse, PROTOCOL_VERSION } from '../native/protocol';
 import { ExtensionMessageEnvelope } from '../native/messages';
 
 const client = new NativeClient();
 
-chrome.runtime.onInstalled.addListener(() => {
-  console.log("ShadowShield extension installed");
-  client.connect();
+export function ensureNativeHandshake(
+  nativeClient: NativeClient,
+  extensionVersion: string = chrome.runtime.getManifest?.().version ?? "2.0.0"
+): void {
+  const needsHandshake = !nativeClient.isConnected();
+  nativeClient.connect();
+  if (!needsHandshake) {
+    return;
+  }
 
-  // Test Hello
-  client.sendRequest<HelloResponse>("Hello", {
-    extension_version: chrome.runtime.getManifest().version,
-    protocol_version: 1
-  } as HelloRequest)
-  .then(resp => {
-    console.log("Hello response:", resp);
-  })
-  .catch(err => {
-    console.error("Failed to handshake:", err);
+  void nativeClient
+    .sendRequest<HelloResponse>("Hello", {
+      extension_version: extensionVersion,
+      protocol_version: PROTOCOL_VERSION,
+    } as HelloRequest)
+    .catch(() => {
+      // Handshake failure will surface cleanly when explicit requests run.
+    });
+}
+
+export function registerBackgroundListeners(nativeClient: NativeClient = client): void {
+  chrome.runtime.onInstalled.addListener(() => {
+    ensureNativeHandshake(nativeClient);
   });
-});
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  chrome.runtime.onStartup?.addListener(() => {
+    ensureNativeHandshake(nativeClient);
+  });
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message && message.shadowshield === true) {
-        const env = message as ExtensionMessageEnvelope;
-        
-        // Ensure client is connected
-        client.connect();
+      const env = message as ExtensionMessageEnvelope;
 
-        client.sendRequest(env.payload.type, env.payload)
-            .then(response => {
-                sendResponse({ success: true, response });
-            })
-            .catch(error => {
-                sendResponse({ success: false, error: error.message });
-            });
-        
-        return true; // Keep message channel open for async response
+      ensureNativeHandshake(nativeClient);
+
+      nativeClient
+        .sendRequest(env.payload.type, env.payload)
+        .then(response => {
+          sendResponse({ success: true, response });
+        })
+        .catch(error => {
+          sendResponse({ success: false, error: error.message });
+        });
+
+      return true; // Keep message channel open for async response
     }
-});
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.runtime?.onInstalled) {
+  registerBackgroundListeners(client);
+}

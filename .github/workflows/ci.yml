@@ -2,26 +2,139 @@ name: CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "develop/v2" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "develop/v2" ]
 
 jobs:
   rust-checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      
+      - uses: actions/checkout@v4
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          
+
       - name: Check formatting
         run: cargo fmt --all -- --check
-        
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-        
+
+      - name: Build binaries
+        run: cargo build --workspace
+
       - name: Run tests
         run: cargo test --workspace --all-features
+
+  js-ts-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Extension quality gates
+        run: |
+          pnpm --dir apps/extension test
+          pnpm --dir apps/extension typecheck
+          pnpm --dir apps/extension lint
+          pnpm --dir apps/extension build
+
+      - name: VS Code quality gates and VSIX
+        run: |
+          pnpm --dir apps/vscode test
+          pnpm --dir apps/vscode typecheck
+          pnpm --dir apps/vscode build
+          pnpm --dir apps/vscode package:vsix
+
+      - name: Desktop frontend quality gates
+        run: |
+          pnpm --dir apps/desktop test
+          pnpm --dir apps/desktop typecheck
+          pnpm --dir apps/desktop lint
+          pnpm --dir apps/desktop build
+
+  desktop-rust-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Tauri Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stage sidecars and bundled resources
+        run: ./scripts/prepare-desktop-resources.sh --debug
+
+      - name: Check desktop formatting
+        run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+
+      - name: Clippy desktop crate
+        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run desktop Rust tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  macos-desktop-checks:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stage sidecars and bundled resources
+        run: ./scripts/prepare-desktop-resources.sh --debug
+
+      - name: Check desktop formatting and clippy
+        run: |
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run macOS desktop Rust tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

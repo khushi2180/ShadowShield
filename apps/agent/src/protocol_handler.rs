@@ -5,27 +5,57 @@ use shadowshield_protocol::ipc::{
     InspectRequest, InspectResponse, IpcErrorPayload, IpcErrorResponse, IpcRequest, IpcResponse,
 };
 use shadowshield_protocol::{AiServiceId, InspectionRequest, InspectionSource, SensitiveText};
-use std::io::{self};
+use std::io::{self, Read, Write};
 
 use crate::native_messaging::{read_message, write_message, NativeMessagingError};
+use crate::native_presence::{NativeHostPresenceReporter, NativePresenceConfig};
 
 const PROTOCOL_VERSION: u32 = 1;
-const AGENT_VERSION: &str = "0.1.0-dev";
+const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn run_host_mode() {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    run_host_mode_with_io(stdin.lock(), stdout.lock(), NativePresenceConfig::default());
+}
 
+/// Executes native host framing loop over caller-provided streams with optional daemon presence reporting.
+pub fn run_host_mode_with_io<R: Read, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    presence_config: NativePresenceConfig,
+) {
     // Disable all log outputs to stdout, redirect to stderr to protect framing
     // Note: env_logger init should be configured to stderr in main.rs
-
     let inspector = Inspector::new();
+    let presence = NativeHostPresenceReporter::start(presence_config);
 
     loop {
-        match read_message::<_, IpcRequest>(stdin.lock()) {
+        match read_message::<_, IpcRequest>(&mut reader) {
             Ok(Some(req)) => {
+                let maybe_hello_ver = if req.msg_type == "Hello" {
+                    req.payload
+                        .get("extension_version")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                };
+
                 let resp = handle_request(req, &inspector);
-                if let Err(e) = write_message(stdout.lock(), &resp) {
+                if resp.msg_type != "Error" {
+                    let compatible_hello = resp.msg_type != "HelloResponse"
+                        || resp
+                            .payload
+                            .get("compatible")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                    if compatible_hello {
+                        presence.activate(maybe_hello_ver.as_deref());
+                    }
+                }
+
+                if let Err(e) = write_message(&mut writer, &resp) {
                     error!("Failed to write native messaging response: {:?}", e);
                     break;
                 }
@@ -40,7 +70,7 @@ pub fn run_host_mode() {
                         error!("Received oversized message: {} bytes", size);
                         // Write error back
                         let _ = write_message(
-                            stdout.lock(),
+                            &mut writer,
                             &IpcErrorResponse {
                                 protocol_version: PROTOCOL_VERSION,
                                 request_id: None,
@@ -61,9 +91,11 @@ pub fn run_host_mode() {
             }
         }
     }
+
+    presence.shutdown();
 }
 
-fn handle_request(req: IpcRequest, inspector: &Inspector) -> IpcResponse {
+pub fn handle_request(req: IpcRequest, inspector: &Inspector) -> IpcResponse {
     if req.protocol_version != PROTOCOL_VERSION {
         return build_error(
             req.request_id,
@@ -91,6 +123,7 @@ fn handle_request(req: IpcRequest, inspector: &Inspector) -> IpcResponse {
                     agent_version: AGENT_VERSION.to_string(),
                     protocol_version: PROTOCOL_VERSION,
                     compatible: hello.protocol_version == PROTOCOL_VERSION,
+                    capabilities: None,
                 },
             )
         }

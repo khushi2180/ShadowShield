@@ -66,6 +66,13 @@ impl AiServiceRegistry {
             classification: AiServiceClassification::Approved, // Presentation policy
         });
 
+        let _ = registry.register(AiService {
+            id: AiServiceId::new("github_copilot").unwrap(),
+            display_name: "GitHub Copilot".to_string(),
+            vendor: "GitHub".to_string(),
+            classification: AiServiceClassification::Approved, // Presentation policy
+        });
+
         registry
     }
 }
@@ -119,5 +126,31 @@ mod tests {
 
         // List
         assert_eq!(registry.list().len(), 1);
+    }
+
+    #[test]
+    fn test_default_registry_copilot_approval_preserves_unknown_isolation() {
+        let registry = AiServiceRegistry::new_with_defaults();
+
+        assert_eq!(
+            registry.classification(&AiServiceId::new("github_copilot").unwrap()),
+            AiServiceClassification::Approved
+        );
+        assert_eq!(
+            registry.classification(&AiServiceId::new("chatgpt").unwrap()),
+            AiServiceClassification::Approved
+        );
+        assert_eq!(
+            registry.classification(&AiServiceId::new("gemini").unwrap()),
+            AiServiceClassification::Approved
+        );
+        assert_eq!(
+            registry.classification(&AiServiceId::new("claude").unwrap()),
+            AiServiceClassification::Unknown
+        );
+        assert_eq!(
+            registry.classification(&AiServiceId::new("unapproved_service").unwrap()),
+            AiServiceClassification::Unknown
+        );
     }
 }
